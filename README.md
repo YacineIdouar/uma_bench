@@ -15,14 +15,16 @@ library, with a small command-line program on top. The reasons behind each bench
 
 ## Build and run
 
-Needs CMake 3.20, a C++17 compiler, hwloc 2.4 or later (not 3) and, for the GPU, Vulkan and `glslc`.
+Needs CMake 3.20, a C++17 compiler, hwloc 2.4 or later (not 3) and, for the GPU, Vulkan and `glslc`. The CPU kernels use
+[MIPP](https://github.com/aff3ct/MIPP) (version 1, branch `master`), a git submodule.
 
 ```sh
-cmake -B build && cmake --build build -j
+git submodule update --init                  # once after cloning, or after pulling a version that did not have MIPP
+cmake -B build && cmake --build build -j     # another compiler: cmake -B build -DCMAKE_CXX_COMPILER=clang++
 ctest --test-dir build
 
 ./run.sh                                     # builds if needed, then runs B0 to B3 (5 min)
-./run.sh --build build-make                  # the same, with another build folder
+./run.sh --build build-clang --cxx clang++   # the same, with another build folder and another compiler
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # a simple picture: who shares what, who gets how much bandwidth
 ```

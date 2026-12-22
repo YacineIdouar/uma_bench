@@ -27,7 +27,20 @@ find_package(PkgConfig REQUIRED)
 set(UMA_BENCH_HWLOC_SPEC "hwloc>=2.4" "hwloc<3")
 pkg_check_modules(hwloc REQUIRED IMPORTED_TARGET ${UMA_BENCH_HWLOC_SPEC})
 
+set(mipp_include ${CMAKE_CURRENT_SOURCE_DIR}/lib/MIPP/include)
+if(NOT EXISTS ${mipp_include}/mipp.h)
+    message(FATAL_ERROR "lib/MIPP is empty. Run: git submodule update --init")
+endif()
+
 # ------------------------------------------------------------------------------------------------------------ library
+# apart, because the tests use these objects too
+add_library(uma_bench_kernels OBJECT src/cpu_kernels.cpp)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    target_sources(uma_bench_kernels PRIVATE src/cpu_kernels_avx2.cpp)
+    set_source_files_properties(src/cpu_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS -mavx2)
+endif()
+target_include_directories(uma_bench_kernels SYSTEM PRIVATE ${mipp_include})
+
 add_library(uma_bench
     src/affinity.cpp
     src/benchmarks_counters.cpp
@@ -35,23 +48,26 @@ add_library(uma_bench
     src/benchmarks_settle.cpp
     src/benchmarks_bandwidth.cpp
     src/counters.cpp
-    src/cpu_kernels.cpp
     src/cpu_load.cpp
     src/machine.cpp
     src/perf_events.cpp
     src/results.cpp
-    src/topology.cpp)
+    src/topology.cpp
+    $<TARGET_OBJECTS:uma_bench_kernels>)
 add_library(uma_bench::uma_bench ALIAS uma_bench)
 
 target_compile_features(uma_bench PUBLIC cxx_std_17)
+target_compile_features(uma_bench_kernels PRIVATE cxx_std_17)
 set_target_properties(uma_bench PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR} # the API may change until 1.0
+    SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}) # the API may change until 1.0
+set_target_properties(uma_bench uma_bench_kernels PROPERTIES
     CXX_EXTENSIONS OFF
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
     POSITION_INDEPENDENT_CODE ON) # so that the static library can go into a shared one
 target_compile_options(uma_bench PRIVATE -Wall -Wextra)
+target_compile_options(uma_bench_kernels PRIVATE -Wall -Wextra)
 target_compile_definitions(uma_bench PRIVATE UMA_BENCH_VERSION="${PROJECT_VERSION}")
 
 set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)

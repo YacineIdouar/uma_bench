@@ -11,7 +11,7 @@ foreach(name ${tests})
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endforeach()
 # the kernels are not part of the public interface: a shared library does not show them
-target_sources(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src/cpu_kernels.cpp)
+target_sources(test_cpu PRIVATE $<TARGET_OBJECTS:uma_bench_kernels>)
 target_include_directories(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
 # these two use all the cores or the GPU
 set_tests_properties(cpu PROPERTIES RUN_SERIAL ON)

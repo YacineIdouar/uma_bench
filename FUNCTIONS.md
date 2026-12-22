@@ -184,7 +184,7 @@ their size.
 | `run_for(op, seconds)` | Repeats passes until the time is over | The **duration** is known: warm up, or load the DRAM while something else is measured |
 | `set_compute_iterations(n)`, `compute_iterations()` | Set or read the length of a `COMPUTE` pass | Give it the duration of a memory pass, for a fair comparison |
 | `bytes_per_thread()`, `threads()` | Real size and number of threads | Compute the total memory (the size is rounded up to 4 KiB) |
-| `Cpu_load::instruction_set()` | Kernels in use: `avx2`, `sse2`, `neon` or `generic` | Save it with the results: two machines may not run the same code |
+| `Cpu_load::instruction_set()` | Kernels in use: `avx2`, `sse2` or `neon` | Save it with the results: two machines may not run the same code |
 
 **Which kernel?** The traffic is for each byte that the kernel touches; a copy of *n* bytes touches 2*n*.
 

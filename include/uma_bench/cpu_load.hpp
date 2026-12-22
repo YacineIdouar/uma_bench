@@ -49,7 +49,7 @@ class UMA_BENCH_EXPORT Cpu_load
     size_t bytes_per_thread() const;
     size_t threads() const;
 
-    static std::string instruction_set(); // the one the kernels use on this CPU: "avx2", "sse2", "neon", "generic"
+    static std::string instruction_set(); // the one the kernels use on this CPU: "avx2", "sse2", "neon"
 
   private:
     struct Impl;
