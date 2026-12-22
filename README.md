@@ -9,7 +9,7 @@ library, with a small command-line program on top. The reasons behind each bench
 |---|---|---|
 | B0 | Inventory: cores and who is close to whom (hwloc), caches, GPUs, counters | done |
 | B1 | DRAM counters against loads whose traffic is known | done |
-| B2 | How long before the clocks are steady, and does the chip slow down in the long run | done |
+| B2 | How long before the clocks are steady; copy bandwidth of all the cores and of the GPU, alone and together | done |
 | B3–B8 | Peak bandwidth, latency, sharing, power, prediction | not started |
 
 ## Build and run
@@ -20,7 +20,7 @@ Needs CMake 3.20, a C++17 compiler, hwloc 2.4 or later (not 3) and, for the GPU,
 cmake -B build && cmake --build build -j
 ctest --test-dir build
 
-./run.sh                                     # builds if needed, then runs B0, B1 and B2 (3 to 4 min)
+./run.sh                                     # builds if needed, then runs B0, B1 and B2 (4 min)
 ./run.sh --build build-make                  # the same, with another build folder
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # a simple picture: who shares what, who gets how much bandwidth
@@ -83,5 +83,5 @@ CMake options: `BUILD_SHARED_LIBS`, `UMA_BENCH_VULKAN` (OFF: CPU only), `UMA_BEN
 - **A normal CPU write** may or may not read the line first, depending on the core and on the load. Use the
   non-temporal kernels (`WRITE_NT`, `COPY_NT`) when the traffic must be known.
 - **Counters** exist for Intel laptop and desktop chips only for now. Elsewhere B1 is skipped; B0 and B2 run.
-- **Arm**: B0 has run on a Jetson Orin, where the GPU kernels give the right results. The rest has not run on Arm yet.
+- **Arm**: B0 and B2 have run on a Jetson AGX Orin, where the GPU kernels give the right results.
 - With several GPUs, Vulkan also wakes the discrete one. `VK_LOADER_DRIVERS_SELECT='*intel*'` avoids it.

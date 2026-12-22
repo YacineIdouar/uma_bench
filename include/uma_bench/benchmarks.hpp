@@ -107,7 +107,8 @@ check_counters(const Topology& topology, Gpu* gpu, const Counter_check_options& 
 // ------------------------------------------------------------------------- B2: how long before the clocks are steady?
 struct Settle_options
 {
-    // The CPU threads, see Placement; empty: all the cores of each type, one type at a time. The long run uses the first.
+    // The CPU threads, see Placement; empty: all the cores of each type, one type at a time, then all the cores of the
+    // machine. The long run uses the last one.
     std::vector<std::string> placements;
     double idle = 0.5;                                      // seconds of sleep before each warm-up
     double warm_up = 0.6;                                   // seconds of load whose first passes are studied
@@ -157,13 +158,20 @@ struct Settle
         size_t pairs = 0;
         Difference difference;
     };
+    struct Bandwidth // of a memory copy: bytes that the program reads and writes, per second. The DRAM may move more.
+    {
+        std::string device; // "cpu P:0", "cpu all:0", "gpu"
+        double alone = 0.;
+        std::optional<double> together; // the long run, for the CPU threads and the GPU that take part in it
+    };
     std::vector<Curve> curves;
     std::vector<Warm_up> warm_ups;
     std::vector<Gap> gaps;
     std::vector<Second> drift;
     std::vector<Same> same;
+    std::vector<Bandwidth> bandwidths;
 
-    // settle_curves.csv, settle_warm_up.csv, settle_gaps.csv, settle_drift.csv, settle_same.csv
+    // settle_curves.csv, settle_warm_up.csv, settle_gaps.csv, settle_drift.csv, settle_same.csv, settle_bandwidth.csv
     UMA_BENCH_EXPORT void save(const std::string& dir) const;
 };
 

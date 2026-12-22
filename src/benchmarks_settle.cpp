@@ -194,7 +194,9 @@ measure_settling(const Topology& topology, Gpu* const gpu, const Settle_options&
     };
     say("setting the length of the arithmetic kernels");
     std::vector<Cores> cores;
-    for (const auto& text : placements_or_all(topology, o.placements))
+    auto placements = placements_or_all(topology, o.placements);
+    if (o.placements.empty() && topology.kinds().size() > 1) placements.push_back("all:0");
+    for (const auto& text : placements)
     {
         const auto cpus = topology.place(Placement::parse(text));
         // a pass must stay short, even for two slow cores: hence only the caches that they can use
@@ -264,10 +266,32 @@ measure_settling(const Topology& topology, Gpu* const gpu, const Settle_options&
                     ((i + (size_t)turn) % 2 ? b : a).push_back(load.run(load.short_run).seconds);
             result.same.push_back({ load.name, o.same_pairs, compare(a, b) });
         }
+    say("bandwidth of each side alone");
+    for (const auto& c : cores)
+    {
+        c.load->run_for(Cpu_op::COPY, 0.5);
+        result.bandwidths.push_back({ "cpu " + c.placement, c.load->run_for(Cpu_op::COPY, 1.).bytes_per_second(), {} });
+    }
+    if (gpu)
+    {
+        gpu->run_for(Gpu_op::COPY, 0.5);
+        result.bandwidths.push_back({ "gpu", gpu->run_for(Gpu_op::COPY, 1.).bytes_per_second(), {} });
+    }
     if (o.drift >= 1.)
     {
         say("full load for " + std::to_string(std::lround(o.drift)) + " s");
-        result.drift = long_run(*cores.front().load, cores.front().cpus, gpu, (size_t)std::lround(o.drift));
+        result.drift = long_run(*cores.back().load, cores.back().cpus, gpu, (size_t)std::lround(o.drift));
+        if (gpu)
+        {
+            std::vector<double> cpu_rates, gpu_rates;
+            for (const auto& second : result.drift)
+            {
+                cpu_rates.push_back(second.cpu_bytes_per_second);
+                gpu_rates.push_back(*second.gpu_bytes_per_second);
+            }
+            result.bandwidths[cores.size() - 1].together = mean(cpu_rates);
+            result.bandwidths.back().together = mean(gpu_rates);
+        }
     }
     return result;
 }
@@ -291,6 +315,9 @@ Settle::save(const std::string& dir) const
     for (const auto& x : drift)
         d.row(x.time, x.cpu_bytes_per_second, x.gpu_bytes_per_second, x.cpu_mhz, x.gpu_mhz, x.package_watts,
               x.throttling);
+    Csv b(dir + "/settle_bandwidth.csv", { "device", "alone_bytes_per_s", "together_bytes_per_s" });
+    for (const auto& x : bandwidths)
+        b.row(x.device, x.alone, x.together);
     Csv s(dir + "/settle_same.csv", { "load", "pairs", "difference", "low", "high" });
     for (const auto& x : same)
         s.row(x.load, x.pairs, x.difference.relative, x.difference.low, x.difference.high);

@@ -81,24 +81,27 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`), 
 
 ### 2.4 `measure_settling()`: B2, when is a measurement valid?
 
-It runs four tests, each on a memory copy and on arithmetic, for each type of core and for the GPU:
+It runs five tests. The first three use a memory copy and arithmetic, on each type of core, on all the cores together and on
+the GPU. The last two only copy:
 
 | Test | Question | What to do with the answer |
 |---|---|---|
 | **Warm-up** (`warm_ups`, `curves`) | After a sleep, when do passes reach a steady duration? | Warm up at least that long before measuring |
 | **Pauses** (`gaps`) | How much slower is a pass after 0.1 to 100 ms of sleep? | Know which pauses an experiment can afford |
 | **Same** (`same`) | Does a load compared with itself show a difference? | Its interval is the smallest effect you can claim |
-| **Long run** (`drift`) | Do 30 s of CPU and GPU copy slow down as the chip heats up? | Know if long experiments need fixed clocks |
+| **Long run** (`drift`) | Do 30 s of copy by all the cores and the GPU slow down as the chip heats up? | Know if long experiments need fixed clocks |
+| **Bandwidth** (`bandwidths`) | How much does each side copy alone, and during the long run? | See who loses what when the memory is shared |
 
-- **Why:** without it, a change of clock looks like a memory effect. After 100 ms of sleep, arithmetic on the P-cores is 2.5
+- **Why:** without it, a change of clock looks like a memory effect. After 100 ms of sleep, arithmetic on the P-cores is 2.4
   times slower, with no memory involved.
-- **On the laptop:** a warm-up of 0.3 s is enough for everything, and nothing drifts over 30 s. *(P-cores and GPU only, with a
-  video playing: to be measured again.)*
-- **The long run differs a little:** it uses only the first placement and only the copy.
+- **On the laptop:** copies are steady after 60 ms at most, and GPU arithmetic, the slowest, after 0.3 s. Nothing drifts over
+  30 s. The 16 cores alone copy 59 GB/s and the GPU 68; together, they get 30 and 33.
+- **The bandwidth is what the program reads and writes.** It can be measured on every machine, even without DRAM counters. The
+  DRAM may move more, because a CPU may read a line before writing it (§2.3).
 
 | Option (`Settle_options`) | Default | Meaning |
 |---|---|---|
-| `placements` | All the cores of each type | Cores to test |
+| `placements` | All the cores of each type, then all the cores | Cores to test. The long run uses the last placement |
 | `idle`, `warm_up`, `warm_up_repeats` | 0.5 s, 0.6 s, 6 | Sleep before each warm-up, its length, how many |
 | `gaps`, `gap_repeats`, `gap_seconds` | 0 to 100 ms, 15, 0.3 s | Pauses to try, and the least number and duration of each |
 | `same_pairs` | 15 | Pairs in the "same" test; 0 skips it |
@@ -300,10 +303,10 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 
 | Command | What it runs | Time |
 |---|---|---|
-| `./run.sh` | Builds if needed, then B0, B1 and B2 | 3 to 4 min |
+| `./run.sh` | Builds if needed, then B0, B1 and B2 | 4 min |
 | `build/uma-bench inventory` | `save_inventory()`, `verify()`, then B0 | 5 s |
 | `build/uma-bench counters` | `measure_background()`, then B1 | 1 min |
-| `build/uma-bench settle` | `measure_background()`, then B2 | 2 min |
+| `build/uma-bench settle` | `measure_background()`, then B2 | 3 min |
 | `scripts/report.py results/<machine>` | Tables and figures, in `report.md` | |
 | `scripts/snapshot.py results/<machine>` | A simple picture: who shares what, and who gets how much bandwidth. The details are in `report.md` | |
 | `sudo scripts/clocks.sh lock`, then `restore` | Fixes the clocks, then puts them back | |
@@ -321,5 +324,4 @@ previous results of the machine.
   GPU groups. B6 needs a rate that can be set.
 - **Split the counted traffic** between the CPU and the GPU. Each side's traffic must be computed with `expected_traffic()`.
 - **Count DRAM traffic outside Intel laptop and desktop chips.** The clock of the GPU is also read on Intel only.
-- **Promise much on Arm.** B0 has run on a Jetson Orin, where the GPU kernels give the right results. The rest has not run on
-  Arm yet.
+- **Promise much on Arm.** B0 and B2 have run on one machine, a Jetson AGX Orin. B1 has no counter to check there.

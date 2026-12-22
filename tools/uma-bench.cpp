@@ -20,7 +20,7 @@ const char* const usage = R"(uma-bench COMMAND [OPTIONS]
 Commands
   inventory   B0: cores, caches, GPUs, counters; checks with a cache line who is close to whom (5 s)
   counters    B1: compares the DRAM counters with loads whose traffic is known (1 min)
-  settle      B2: how long before the clocks are steady (2 min)
+  settle      B2: how long before the clocks are steady; copy bandwidth, alone and together (3 min)
   all         the three of them
 
 Options
@@ -251,6 +251,13 @@ struct Session
         for (const auto& x : s.same)
             std::printf("  %-17s %+.2f%%, 95%% interval %+.2f%% to %+.2f%%\n", x.load.c_str(),
                         100. * x.difference.relative, 100. * x.difference.low, 100. * x.difference.high);
+        std::printf("\nCopy, GB/s read and written by the program\n  %-10s %7s %14s\n", "", "alone", "CPU and GPU");
+        for (const auto& b : s.bandwidths)
+        {
+            std::printf("  %-10s %7.1f %14s", b.device.c_str(), b.alone * 1e-9, text(b.together, 1, 1e-9).c_str());
+            if (b.together) std::printf("   (%+.0f%%)", 100. * (*b.together / b.alone - 1.));
+            std::printf("\n");
+        }
         if (s.drift.empty()) return;
         std::printf("\nCPU and GPU copy together, GB/s\n  %6s %8s %8s %9s %9s %8s  %s\n", "second", "CPU", "GPU",
                     "CPU MHz", "GPU MHz", "watts", "GPU throttling");

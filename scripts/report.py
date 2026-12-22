@@ -208,9 +208,9 @@ def main():
                     return name
             return "only the memory"
 
-        groups = {}
+        groups, order = {}, [k["name"] for k in machine["core_kinds"]]
         for p in pairs:
-            a, b = int(p["cpu_a"]), int(p["cpu_b"])
+            a, b = sorted((int(p["cpu_a"]), int(p["cpu_b"])), key=lambda c: order.index(kind_of[c]))
             groups.setdefault((f"{kind_of[a]}-{kind_of[b]}", shared(a, b)), []).append(p["ns"])
         out += ["## B0: cache line between two CPUs", ""]
         out += table(["Cores", "In common", "Pairs", "Median, ns", "Range, ns"],
@@ -255,6 +255,15 @@ def main():
                     "difference that can be seen:", ""]
             out += table(["Load", "Difference", "95% interval"],
                          [[s["load"], f"{s['difference']:+.1%}", f"{s['low']:+.1%} to {s['high']:+.1%}"] for s in same])
+        copies = rows(folder, "settle_bandwidth.csv")
+        if copies:
+            out += ["Copy bandwidth, in bytes that the program reads and writes (the DRAM may move more). Together: all the "
+                    "cores and the GPU, during the long run.", ""]
+            out += table(["", "Alone, GB/s", "Together, GB/s", "Change"],
+                         [[b["device"], f"{b['alone_bytes_per_s'] / 1e9:.1f}"] +
+                          (["", ""] if b["together_bytes_per_s"] is None else
+                           [f"{b['together_bytes_per_s'] / 1e9:.1f}",
+                            f"{b['together_bytes_per_s'] / b['alone_bytes_per_s'] - 1:+.0%}"]) for b in copies])
         drift = rows(folder, "settle_drift.csv")
         if drift:
             if plt:
