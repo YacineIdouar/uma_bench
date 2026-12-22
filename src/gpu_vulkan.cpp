@@ -10,6 +10,7 @@
 #include "gpu_common.hpp"
 #include "shaders/compute_spv.hpp"
 #include "shaders/load_spv.hpp"
+#include "uma_bench/results.hpp"
 
 namespace uma_bench
 {
@@ -407,6 +408,10 @@ struct Gpu::Impl
         const Push push{ (uint32_t)(bytes / 16), iterations };
         vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, query);
+        // Asahi's driver writes a time at the end of a block of commands: without this barrier, the launch would be in
+        // the same block, and the first time would be read after it
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
         vkCmdDispatch(c, groups, 1, 1);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, query + 1);
         // the CPU may read the result once the fence is signalled
@@ -425,7 +430,12 @@ struct Gpu::Impl
         std::vector<Pass> done;
         const auto collect = [&](const size_t slot)
         {
-            check(vkWaitForFences(device, 1, &slots[slot].fence, VK_TRUE, timeout_ns), "vkWaitForFences()");
+            const VkResult r = vkWaitForFences(device, 1, &slots[slot].fence, VK_TRUE, timeout_ns);
+            if (r == VK_TIMEOUT)
+                throw std::runtime_error(std::string("the GPU kernel '") + gpu_op_name(op) +
+                                         "' is still running after " + std::to_string(timeout_ns / 1'000'000'000) +
+                                         " s");
+            check(r, "vkWaitForFences()");
             check(vkResetFences(device, 1, &slots[slot].fence), "vkResetFences()");
             uint64_t t[2];
             check(vkGetQueryPoolResults(device, queries, 2 * (uint32_t)slot, 2, sizeof(t), t, sizeof(t[0]),
@@ -465,6 +475,20 @@ Gpu::Gpu(const Gpu_info& info, const Gpu_options& options)
     impl->allocate(options);
     impl->build_pipelines();
     impl->execute(Gpu_op::WRITE, 1, 0.); // the memory now exists, with data that does not compress
+
+    // Launches that wait in a queue follow each other closely, at least sometimes: other programs may use the GPU
+    // between two of them. If a duration never comes near the time from one start to the next, the durations are wrong,
+    // and so would be every result. Very short launches are left out: the time between two of them does count.
+    const std::vector<Pass> passes = impl->execute(Gpu_op::WRITE, 30, 0.).passes[0];
+    std::vector<double> durations, periods;
+    for (size_t i = 1; i < passes.size(); i++)
+    {
+        durations.push_back(passes[i].seconds);
+        periods.push_back(passes[i].start - passes[i - 1].start);
+    }
+    const double closest = *std::min_element(periods.begin(), periods.end());
+    if (closest > 0.25e-3 && median(durations) < closest / 4.)
+        throw std::runtime_error("the driver of the GPU '" + impl->info.name + "' does not time its kernels correctly");
 }
 
 Gpu::~Gpu() = default;

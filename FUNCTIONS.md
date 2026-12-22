@@ -6,7 +6,7 @@
 
 The library has two layers:
 
-- **Three benchmarks** (§2). Each answers one question about the machine. Run them first on any new machine.
+- **Four benchmarks** (§2). Each answers one question about the machine. Run them first on any new machine.
 - **Building blocks** (§3): choose CPUs, load the CPU or the GPU, read the counters, compare results. The benchmarks are
   made of them, and so will be your own experiments (§4).
 
@@ -20,6 +20,7 @@ The library has two layers:
 | Know which cores are really close to each other | `measure_neighbours()` (B0) |
 | Know if the DRAM counters can be trusted | `check_counters()` (B1) |
 | Know how long to warm up before measuring | `measure_settling()` (B2) |
+| Know how fast each side reads and writes, alone and together | `measure_bandwidth()` (B3) |
 | Choose cores without writing their numbers | `Topology::place()` |
 | Load the DRAM from the CPU | `Cpu_load` |
 | Load the DRAM from the GPU | `Gpu` |
@@ -35,7 +36,7 @@ The library has two layers:
 
 Header: `uma_bench/benchmarks.hpp`. Each function returns its results, and `save(dir)` writes them as CSV files in a folder
 that exists. Nothing is printed. To follow a run, pass a `Progress` function: it receives a line of text at each step. The
-results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`), whose fields are described in the header.
+results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `Bandwidth`), whose fields are described in the header.
 
 **Run them one at a time.** They all measure the DRAM, so two at once would measure each other.
 
@@ -81,8 +82,8 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`), 
 
 ### 2.4 `measure_settling()`: B2, when is a measurement valid?
 
-It runs five tests. The first three use a memory copy and arithmetic, on each type of core, on all the cores together and on
-the GPU. The last two only copy:
+It runs four tests. The first three use a memory copy and arithmetic, on each type of core, on all the cores together and on
+the GPU. The last one only copies:
 
 | Test | Question | What to do with the answer |
 |---|---|---|
@@ -90,14 +91,11 @@ the GPU. The last two only copy:
 | **Pauses** (`gaps`) | How much slower is a pass after 0.1 to 100 ms of sleep? | Know which pauses an experiment can afford |
 | **Same** (`same`) | Does a load compared with itself show a difference? | Its interval is the smallest effect you can claim |
 | **Long run** (`drift`) | Do 30 s of copy by all the cores and the GPU slow down as the chip heats up? | Know if long experiments need fixed clocks |
-| **Bandwidth** (`bandwidths`) | How much does each side copy alone, and during the long run? | See who loses what when the memory is shared |
 
 - **Why:** without it, a change of clock looks like a memory effect. After 100 ms of sleep, arithmetic on the P-cores is 2.4
   times slower, with no memory involved.
 - **On the laptop:** copies are steady after 60 ms at most, and GPU arithmetic, the slowest, after 0.3 s. Nothing drifts over
-  30 s. The 16 cores alone copy 59 GB/s and the GPU 68; together, they get 30 and 33.
-- **The bandwidth is what the program reads and writes.** It can be measured on every machine, even without DRAM counters. The
-  DRAM may move more, because a CPU may read a line before writing it (§2.3).
+  30 s.
 
 | Option (`Settle_options`) | Default | Meaning |
 |---|---|---|
@@ -109,6 +107,34 @@ the GPU. The last two only copy:
 
 `analyse_warm_up()` does the analysis alone, on curves you already have. `settled_after` has no value when the curves are too
 noisy to tell: measure again on a quiet machine, do not guess.
+
+### 2.5 `measure_bandwidth()`: B3, how fast can each side read and write?
+
+| Result | What is measured |
+|---|---|
+| `alone` | Read, write and copy, on each type of core, on all the cores together, then on the GPU |
+| `together` | All the cores and the GPU at the same time: both read, both write, one reads while the other writes (both ways), both copy |
+
+- **Why:** this is the first picture of the sharing. It says who loses what, and that depends on who reads and who writes.
+- **On the laptop**, in GB/s:
+
+| All the cores | GPU | Cores, alone → together | GPU, alone → together | Sum |
+|---|---|---|---|---|
+| Read | Read | 83 → 43 | 78 → 37 | 80 |
+| Write | Write | 39 → 21 | 69 → 20 | 41 |
+| Read | Write | 83 → 30 | 69 → 40 | 70 |
+| Write | Read | 39 → 38 | 78 → 15 | 53 |
+
+- **The side that writes wins** when the other one reads. While the cores write, the GPU loses 80% of its reads and the cores
+  almost nothing.
+- **The bandwidth is what the program reads and writes.** It can be measured on every machine, even without DRAM counters. The
+  DRAM may move more, because a CPU may read a line before writing it (§2.3).
+
+| Option (`Bandwidth_options`) | Default | Meaning |
+|---|---|---|
+| `placements` | All the cores of each type, then all the cores | Cores to test. Only the last placement runs with the GPU |
+| `seconds` | 0.5 s | Length of each measure, after 0.3 s of warm-up |
+| `rounds` | 3 | How many times everything is measured. The median is kept, so a short burst of another program does not count |
 
 ---
 
@@ -303,10 +329,11 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 
 | Command | What it runs | Time |
 |---|---|---|
-| `./run.sh` | Builds if needed, then B0, B1 and B2 | 4 min |
+| `./run.sh` | Builds if needed, then B0 to B3 | 5 min |
 | `build/uma-bench inventory` | `save_inventory()`, `verify()`, then B0 | 5 s |
 | `build/uma-bench counters` | `measure_background()`, then B1 | 1 min |
 | `build/uma-bench settle` | `measure_background()`, then B2 | 3 min |
+| `build/uma-bench bandwidth` | `measure_background()`, then B3 | 1 min |
 | `scripts/report.py results/<machine>` | Tables and figures, in `report.md` | |
 | `scripts/snapshot.py results/<machine>` | A simple picture: who shares what, and who gets how much bandwidth. The details are in `report.md` | |
 | `sudo scripts/clocks.sh lock`, then `restore` | Fixes the clocks, then puts them back | |

@@ -158,20 +158,13 @@ struct Settle
         size_t pairs = 0;
         Difference difference;
     };
-    struct Bandwidth // of a memory copy: bytes that the program reads and writes, per second. The DRAM may move more.
-    {
-        std::string device; // "cpu P:0", "cpu all:0", "gpu"
-        double alone = 0.;
-        std::optional<double> together; // the long run, for the CPU threads and the GPU that take part in it
-    };
     std::vector<Curve> curves;
     std::vector<Warm_up> warm_ups;
     std::vector<Gap> gaps;
     std::vector<Second> drift;
     std::vector<Same> same;
-    std::vector<Bandwidth> bandwidths;
 
-    // settle_curves.csv, settle_warm_up.csv, settle_gaps.csv, settle_drift.csv, settle_same.csv, settle_bandwidth.csv
+    // settle_curves.csv, settle_warm_up.csv, settle_gaps.csv, settle_drift.csv, settle_same.csv
     UMA_BENCH_EXPORT void save(const std::string& dir) const;
 };
 
@@ -183,4 +176,40 @@ analyse_warm_up(const std::vector<Settle::Curve>& curves);
 UMA_BENCH_EXPORT Settle
 measure_settling(const Topology& topology, Gpu* gpu, const Settle_options& options = {},
                  const Progress& progress = {});
+
+// --------------------------------------------------------------- B3: how fast can each side read, write and copy memory?
+struct Bandwidth_options
+{
+    // The CPU threads, see Placement; empty: all the cores of each type, one type at a time, then all the cores of the
+    // machine. Only the last one also runs together with the GPU.
+    std::vector<std::string> placements;
+    double seconds = 0.5; // of each measure, after 0.3 s of warm-up
+    size_t rounds = 3;    // all the measures, this many times; the median is kept, so that a burst of another program
+                          // does not count
+};
+
+struct Bandwidth // in bytes that the program reads and writes, per second. The DRAM may move more.
+{
+    struct Alone
+    {
+        std::string device; // "cpu P:0", "cpu all:0", "gpu"
+        std::string op;     // "read", "write", "copy"
+        double bytes_per_second = 0.;
+    };
+    struct Together // the CPU and the GPU at the same time
+    {
+        std::string device; // of the CPU side
+        std::string cpu_op, gpu_op;
+        double cpu_bytes_per_second = 0., gpu_bytes_per_second = 0.;
+    };
+    std::vector<Alone> alone;
+    std::vector<Together> together; // both read, both write, one reads and the other writes, both copy
+
+    UMA_BENCH_EXPORT void save(const std::string& dir) const; // bandwidth_alone.csv, bandwidth_together.csv
+};
+
+// 'gpu' may be null: then nothing is measured together.
+UMA_BENCH_EXPORT Bandwidth
+measure_bandwidth(const Topology& topology, Gpu* gpu, const Bandwidth_options& options = {},
+                  const Progress& progress = {});
 }

@@ -255,15 +255,6 @@ def main():
                     "difference that can be seen:", ""]
             out += table(["Load", "Difference", "95% interval"],
                          [[s["load"], f"{s['difference']:+.1%}", f"{s['low']:+.1%} to {s['high']:+.1%}"] for s in same])
-        copies = rows(folder, "settle_bandwidth.csv")
-        if copies:
-            out += ["Copy bandwidth, in bytes that the program reads and writes (the DRAM may move more). Together: all the "
-                    "cores and the GPU, during the long run.", ""]
-            out += table(["", "Alone, GB/s", "Together, GB/s", "Change"],
-                         [[b["device"], f"{b['alone_bytes_per_s'] / 1e9:.1f}"] +
-                          (["", ""] if b["together_bytes_per_s"] is None else
-                           [f"{b['together_bytes_per_s'] / 1e9:.1f}",
-                            f"{b['together_bytes_per_s'] / b['alone_bytes_per_s'] - 1:+.0%}"]) for b in copies])
         drift = rows(folder, "settle_drift.csv")
         if drift:
             if plt:
@@ -289,6 +280,27 @@ def main():
                     digits = 0 if unit == "MHz" else 1
                     lines.append([name, f"{c[0] * scale:.{digits}f} {unit}", f"{c[1] * scale:.{digits}f} {unit}", c[2]])
             out += ["First and last third of the long run:", ""] + table(["", "First", "Last", "Change"], lines)
+
+    alone = {}
+    for b in rows(folder, "bandwidth_alone.csv"):
+        alone.setdefault(b["device"], {})[b["op"]] = b["bytes_per_s"]
+    if alone:
+        out += ["## B3: how fast can each side read, write and copy memory?", ""] + background(folder, "bandwidth")
+        out += ["In GB/s that the program reads and writes: the DRAM may move more. Each one alone:", ""]
+        out += table(["", "Read", "Write", "Copy"],
+                     [[device] + [f"{rates[op] / 1e9:.1f}" for op in ("read", "write", "copy")]
+                      for device, rates in alone.items()])
+        mixes = rows(folder, "bandwidth_together.csv")
+
+        def side(rate, before):
+            return f"{rate / 1e9:.1f} ({rate / before - 1:+.0%})"
+
+        if mixes:
+            out += ["All the cores and the GPU at the same time, with the change from alone:", ""]
+            out += table(["CPU", "GPU", "CPU, GB/s", "GPU, GB/s", "Sum"],
+                         [[m["cpu_op"], m["gpu_op"], side(m["cpu_bytes_per_s"], alone[m["device"]][m["cpu_op"]]),
+                           side(m["gpu_bytes_per_s"], alone["gpu"][m["gpu_op"]]),
+                           f"{(m['cpu_bytes_per_s'] + m['gpu_bytes_per_s']) / 1e9:.1f}"] for m in mixes])
 
     (folder / "report.md").write_text("\n".join(out))
     print(folder / "report.md")

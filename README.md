@@ -9,8 +9,9 @@ library, with a small command-line program on top. The reasons behind each bench
 |---|---|---|
 | B0 | Inventory: cores and who is close to whom (hwloc), caches, GPUs, counters | done |
 | B1 | DRAM counters against loads whose traffic is known | done |
-| B2 | How long before the clocks are steady; copy bandwidth of all the cores and of the GPU, alone and together | done |
-| B3–B8 | Peak bandwidth, latency, sharing, power, prediction | not started |
+| B2 | How long before the clocks are steady | done |
+| B3 | Read, write and copy bandwidth of the CPU and of the GPU, alone and together | done with all the cores; no search for the best number of threads |
+| B4–B8 | Latency, sharing, power, prediction | not started |
 
 ## Build and run
 
@@ -20,7 +21,7 @@ Needs CMake 3.20, a C++17 compiler, hwloc 2.4 or later (not 3) and, for the GPU,
 cmake -B build && cmake --build build -j
 ctest --test-dir build
 
-./run.sh                                     # builds if needed, then runs B0, B1 and B2 (4 min)
+./run.sh                                     # builds if needed, then runs B0 to B3 (5 min)
 ./run.sh --build build-make                  # the same, with another build folder
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # a simple picture: who shares what, who gets how much bandwidth

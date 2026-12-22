@@ -3,10 +3,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "uma_bench/benchmarks.hpp"
@@ -20,8 +22,9 @@ const char* const usage = R"(uma-bench COMMAND [OPTIONS]
 Commands
   inventory   B0: cores, caches, GPUs, counters; checks with a cache line who is close to whom (5 s)
   counters    B1: compares the DRAM counters with loads whose traffic is known (1 min)
-  settle      B2: how long before the clocks are steady; copy bandwidth, alone and together (3 min)
-  all         the three of them
+  settle      B2: how long before the clocks are steady (3 min)
+  bandwidth   B3: read, write and copy bandwidth of the CPU and of the GPU, alone and together (1 min)
+  all         the four of them
 
 Options
   --out DIR     where to write the results (default: results/<machine>)
@@ -251,13 +254,6 @@ struct Session
         for (const auto& x : s.same)
             std::printf("  %-17s %+.2f%%, 95%% interval %+.2f%% to %+.2f%%\n", x.load.c_str(),
                         100. * x.difference.relative, 100. * x.difference.low, 100. * x.difference.high);
-        std::printf("\nCopy, GB/s read and written by the program\n  %-10s %7s %14s\n", "", "alone", "CPU and GPU");
-        for (const auto& b : s.bandwidths)
-        {
-            std::printf("  %-10s %7.1f %14s", b.device.c_str(), b.alone * 1e-9, text(b.together, 1, 1e-9).c_str());
-            if (b.together) std::printf("   (%+.0f%%)", 100. * (*b.together / b.alone - 1.));
-            std::printf("\n");
-        }
         if (s.drift.empty()) return;
         std::printf("\nCPU and GPU copy together, GB/s\n  %6s %8s %8s %9s %9s %8s  %s\n", "second", "CPU", "GPU",
                     "CPU MHz", "GPU MHz", "watts", "GPU throttling");
@@ -267,6 +263,33 @@ struct Session
             std::printf("  %6.0f %8.1f %8s %9s %9s %8s  %s\n", d.time, d.cpu_bytes_per_second * 1e-9,
                         text(d.gpu_bytes_per_second, 1, 1e-9).c_str(), text(d.cpu_mhz, 0).c_str(),
                         text(d.gpu_mhz, 0).c_str(), text(d.package_watts, 1).c_str(), d.throttling.c_str());
+        }
+    }
+
+    void bandwidth()
+    {
+        Bandwidth_options o;
+        if (options.quick) o.rounds = 1;
+        const Settings before = conditions();
+        const Bandwidth b = measure_bandwidth(topology, open_gpu(), o, progress);
+        b.save(dir);
+        save_settings(dir, "bandwidth_settings", before);
+        std::printf("\nGB/s that the program reads and writes\n\n  alone\n");
+        std::map<std::pair<std::string, std::string>, double> alone;
+        for (const auto& x : b.alone)
+        {
+            alone[{ x.device, x.op }] = x.bytes_per_second;
+            std::printf("  %-10s %-6s %7.1f\n", x.device.c_str(), x.op.c_str(), x.bytes_per_second * 1e-9);
+        }
+        if (b.together.empty()) return;
+        std::printf("\n  together, and the change from alone\n  %-16s %-16s %8s\n", b.together[0].device.c_str(), "gpu",
+                    "sum");
+        for (const auto& x : b.together)
+        {
+            const double cpu = x.cpu_bytes_per_second, gpu_rate = x.gpu_bytes_per_second;
+            std::printf("  %-5s %4.1f %+4.0f%%  %-5s %4.1f %+4.0f%% %8.1f\n", x.cpu_op.c_str(), cpu * 1e-9,
+                        100. * (cpu / alone[{ x.device, x.cpu_op }] - 1.), x.gpu_op.c_str(), gpu_rate * 1e-9,
+                        100. * (gpu_rate / alone[{ "gpu", x.gpu_op }] - 1.), (cpu + gpu_rate) * 1e-9);
         }
     }
 };
@@ -285,7 +308,8 @@ main(int argc, char** argv)
         }
         const Options o = parse(argc, argv);
         const bool all = o.command == "all";
-        if (!all && o.command != "inventory" && o.command != "counters" && o.command != "settle")
+        if (!all && o.command != "inventory" && o.command != "counters" && o.command != "settle" &&
+            o.command != "bandwidth")
             throw std::invalid_argument("unknown command " + o.command);
         Session s(o);
         if (o.use_gpu && !s.chosen) std::cerr << "no integrated GPU found: CPU only\n";
@@ -295,6 +319,7 @@ main(int argc, char** argv)
         else if (all || o.command == "counters")
             s.counters();
         if (all || o.command == "settle") s.settle();
+        if (all || o.command == "bandwidth") s.bandwidth();
         std::printf("\nresults in %s\n", s.dir.c_str());
     }
     catch (const std::invalid_argument& e)

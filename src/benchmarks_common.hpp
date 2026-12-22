@@ -28,6 +28,15 @@ placements_or_all(const Topology& topology, std::vector<std::string> placements)
     return placements;
 }
 
+// The same, then all the cores of the machine together if there are several types.
+inline std::vector<std::string>
+placements_and_all(const Topology& topology, const std::vector<std::string>& placements)
+{
+    auto all = placements_or_all(topology, placements);
+    if (placements.empty() && topology.kinds().size() > 1) all.push_back("all:0");
+    return all;
+}
+
 // Memory large enough for the caches not to matter: 'times' the last-level cache, but at most a quarter of the DRAM.
 // Only the caches that 'cpus' can use count, if some are given.
 inline size_t

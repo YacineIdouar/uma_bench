@@ -9,6 +9,7 @@
 #include "check.hpp"
 #include "cpu_kernels.hpp"
 #include "memory.hpp"
+#include "uma_bench/benchmarks.hpp"
 #include "uma_bench/counters.hpp"
 #include "uma_bench/cpu_load.hpp"
 #include "uma_bench/topology.hpp"
@@ -118,6 +119,19 @@ main()
     if (s0.dram_read) CHECK(*s1.dram_read >= *s0.dram_read);
     for (const auto& s : counters.status())
         CHECK(!s.name.empty() && !s.status.empty());
+
+    Bandwidth_options quick;
+    quick.placements = { topology.kinds()[0].name + ":1" };
+    quick.seconds = 0.1;
+    quick.rounds = 2;
+    size_t steps = 0;
+    const auto b = measure_bandwidth(topology, nullptr, quick, [&](const std::string&) { steps++; });
+    CHECK(steps == 6 && b.alone.size() == 3 && b.together.empty()); // read, write, copy, twice; no GPU
+    for (const auto& x : b.alone)
+        CHECK(x.device == "cpu " + quick.placements[0] && x.bytes_per_second > 1e7 && x.bytes_per_second < 1e12);
+    quick.rounds = 0;
+    CHECK_THROWS(measure_bandwidth(topology, nullptr, quick));
+
     const Gpu_sensors none(""), odd("../../x");
     CHECK(!none.mhz() && !none.throttling() && !odd.mhz());
     return failures != 0;

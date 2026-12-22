@@ -33,6 +33,7 @@ add_library(uma_bench
     src/benchmarks_counters.cpp
     src/benchmarks_neighbours.cpp
     src/benchmarks_settle.cpp
+    src/benchmarks_bandwidth.cpp
     src/counters.cpp
     src/cpu_kernels.cpp
     src/cpu_load.cpp
