@@ -21,6 +21,7 @@ cmake -B build && cmake --build build -j
 ctest --test-dir build
 
 ./run.sh                                     # builds if needed, then runs B0, B1 and B2 (3 to 4 min)
+./run.sh --build build-make                  # the same, with another build folder
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # a simple picture: who shares what, who gets how much bandwidth
 ```
