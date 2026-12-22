@@ -1,0 +1,15 @@
+@PACKAGE_INIT@
+
+# A static library passes its own dependencies on to the program that links it; a shared one keeps them to itself.
+if(NOT "@BUILD_SHARED_LIBS@")
+    include(CMakeFindDependencyMacro)
+    find_dependency(Threads)
+    find_dependency(PkgConfig)
+    pkg_check_modules(hwloc REQUIRED QUIET IMPORTED_TARGET "hwloc>=2.4" "hwloc<3")
+    if("@UMA_BENCH_VULKAN@")
+        find_dependency(Vulkan)
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/uma_bench-targets.cmake")
+check_required_components(uma_bench)

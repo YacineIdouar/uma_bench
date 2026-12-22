@@ -1,0 +1,289 @@
+// Command line of the library: runs a benchmark, prints a summary, writes the result files.
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "uma_bench/benchmarks.hpp"
+
+using namespace uma_bench;
+
+namespace
+{
+const char* const usage = R"(uma-bench COMMAND [OPTIONS]
+
+Commands
+  inventory   B0: cores, caches, GPUs, counters; checks with a cache line who is close to whom (5 s)
+  counters    B1: compares the DRAM counters with loads whose traffic is known (1 min)
+  settle      B2: how long before the clocks are steady (2 min)
+  all         the three of them
+
+Options
+  --out DIR     where to write the results (default: results/<machine>)
+  --gpu NAME    render node, e.g. renderD128 (default: the first integrated GPU)
+  --no-gpu      CPU only
+  --drift S     settle: seconds of full load, 0 for none (default: 30)
+  --quick       shorter and less precise, to see that everything works
+)";
+
+struct Options
+{
+    std::string command, out, gpu;
+    bool use_gpu = true, quick = false;
+    double drift = 30.;
+    bool drift_given = false;
+};
+
+Options
+parse(const int argc, char** const argv)
+{
+    Options o;
+    if (argc < 2) throw std::invalid_argument("a command is missing");
+    o.command = argv[1];
+    for (int i = 2; i < argc; i++)
+    {
+        const std::string name = argv[i];
+        const auto value = [&]() -> std::string
+        {
+            if (i + 1 >= argc) throw std::invalid_argument(name + " needs a value");
+            return argv[++i];
+        };
+        if (name == "--out")
+            o.out = value();
+        else if (name == "--gpu")
+            o.gpu = value();
+        else if (name == "--no-gpu")
+            o.use_gpu = false;
+        else if (name == "--quick")
+            o.quick = true;
+        else if (name == "--drift")
+        {
+            const std::string v = value();
+            size_t used = 0;
+            try
+            {
+                o.drift = std::stod(v, &used);
+            }
+            catch (const std::exception&)
+            {
+            }
+            if (!used || used != v.size() || !(o.drift >= 0.) || o.drift > 3600.)
+                throw std::invalid_argument("--drift: '" + v + "' is not a number of seconds between 0 and 3600");
+            o.drift_given = true;
+        }
+        else
+            throw std::invalid_argument("unknown option " + name);
+    }
+    return o;
+}
+
+const Gpu_info*
+choose(const std::vector<Gpu_info>& gpus, const Options& o)
+{
+    if (!o.use_gpu) return nullptr;
+    for (const auto& g : gpus)
+        if (o.gpu.empty() ? g.integrated : g.render_node == o.gpu) return &g;
+    if (o.gpu.empty()) return nullptr;
+    throw std::invalid_argument("no GPU on " + o.gpu);
+}
+
+std::string
+join(const std::vector<int>& v)
+{
+    std::string s;
+    for (const int x : v)
+        s += (s.empty() ? "" : " ") + std::to_string(x);
+    return s;
+}
+
+struct Session
+{
+    Options options;
+    Topology topology = Topology::detect();
+    Machine machine = Machine::detect(topology);
+    std::vector<Gpu_info> gpus = options.use_gpu ? list_gpus() : std::vector<Gpu_info>{};
+    const Gpu_info* chosen = choose(gpus, options);
+    std::unique_ptr<Gpu> gpu;
+    std::string dir = options.out.empty() ? "results/" + machine.name : options.out;
+    Progress progress = [](const std::string& text) { std::cerr << "  ... " << text << std::endl; };
+
+    explicit Session(const Options& o)
+      : options(o)
+    {
+        std::filesystem::create_directories(dir);
+    }
+
+    Settings settings() const { return current_settings(topology, chosen ? chosen->render_node : ""); }
+
+    // The settings of a run and the traffic of the other programs just before it. To be saved with the results, not before:
+    // an interrupted run must not leave its conditions next to older results.
+    Settings conditions() const
+    {
+        Settings all = settings();
+        if (const auto b = measure_background())
+        {
+            all.emplace_back("background_bytes_per_s", std::to_string((long long)b->median));
+            all.emplace_back("background_high_bytes_per_s", std::to_string((long long)b->high));
+            std::printf("\nTraffic of the other programs: %.1f GB/s, bursts at %.1f GB/s%s\n", b->median * 1e-9,
+                        b->high * 1e-9, b->noisy() ? "  <- NOISY: close what you can (browser, video) and run again" : "");
+            std::fflush(stdout);
+        }
+        return all;
+    }
+
+    Gpu* open_gpu()
+    {
+        if (chosen && !gpu) gpu.reset(new Gpu(*chosen));
+        return gpu.get();
+    }
+
+    void inventory()
+    {
+        const Counters counters;
+        save_inventory(dir, machine, topology, gpus, counters.status(), settings());
+        std::printf("\n%s (%s)\n", machine.cpu_model.c_str(), machine.name.c_str());
+        for (const auto& k : topology.kinds())
+            std::printf("  %-4s cores: CPUs %-32s max %.0f MHz\n", k.name.c_str(), join(k.cpus).c_str(), k.max_mhz);
+        for (const auto& c : topology.l2())
+            std::printf("  L2 %4zu KB: CPUs %s\n", c.bytes >> 10, join(c.cpus).c_str());
+        for (const auto& c : topology.l3())
+            std::printf("  L3 %4zu MB: CPUs %s\n", c.bytes >> 20, join(c.cpus).c_str());
+        if (const auto peak = machine.dram_peak())
+            std::printf("  DRAM: %zu x %s, %.1f GB/s at most\n", machine.modules.size(),
+                        machine.modules.front().type.c_str(), *peak * 1e-9);
+        else
+            std::printf("  DRAM: speed unknown\n");
+        for (const auto& g : gpus)
+            std::printf("  GPU: %s, %s%s\n", g.name.c_str(), g.render_node.c_str(),
+                        &g == chosen ? " (the one under test)" : "");
+        for (const auto& c : counters.status())
+            std::printf("  counter %-14s %s\n", c.name.c_str(), c.status.c_str());
+        std::fflush(stdout);
+        if (Gpu* const g = open_gpu()) std::printf("  GPU kernels: %s\n", g->verify() ? "ok" : "cannot be checked");
+
+        const Neighbours n = measure_neighbours(topology, progress);
+        n.save(dir);
+        std::printf("\nCache line from one CPU to another, ns\n  %-8s %-12s %6s %8s %8s %8s\n", "cores", "in common",
+                    "pairs", "min", "median", "max");
+        for (const auto& g : n.groups)
+            std::printf("  %-8s %-12s %6zu %8.1f %8.1f %8.1f\n", g.kinds.c_str(), to_string(g.distance), g.pairs,
+                        g.min_ns, g.median_ns, g.max_ns);
+        for (const auto& s : n.surprises)
+            std::printf("  unexpected: %s\n", s.c_str());
+    }
+
+    void counters()
+    {
+        Counter_check_options o;
+        if (options.quick)
+        {
+            o.bytes = 1e9;
+            o.repeats = 2;
+        }
+        const Settings before = conditions();
+        const Counter_check c = check_counters(topology, open_gpu(), o, progress);
+        c.save(dir);
+        save_settings(dir, "counters_settings", before);
+        std::printf("\nDRAM counters against known loads, GB\n%29s %15s\n  %-9s %-9s | %6s %6s | %6s %6s | %7s %18s | %6s\n",
+                    "expected", "counted", "device", "kernel", "read", "write", "read", "write", "error", "range",
+                    "GB/s");
+        for (const auto& r : c.rows)
+        {
+            std::printf("  %-9s %-9s | %6.2f %6.2f | %6.2f %6.2f | %+6.1f%% %+7.1f%% to %+5.1f%% | %6.1f",
+                        r.device.c_str(), r.op.c_str(), r.expected.read * 1e-9, r.expected.write * 1e-9,
+                        r.counted.read * 1e-9, r.counted.write * 1e-9, 100. * r.error, 100. * r.min_error,
+                        100. * r.max_error, r.counted.total() / r.seconds * 1e-9);
+            if (r.lines_read_first) std::printf("   %.0f%% of the lines read first", std::max(0., 100. * *r.lines_read_first));
+            std::printf("\n");
+        }
+        std::printf("  Traffic of the idle machine removed. For the normal CPU writes, the error is on the writes only.\n");
+    }
+
+    void settle()
+    {
+        Settle_options o;
+        o.drift = options.drift;
+        if (options.quick)
+        {
+            o.warm_up_repeats = 2;
+            o.gaps = { 0., 1e-2 };
+            o.gap_repeats = 10;
+            o.same_pairs = 5;
+            if (!options.drift_given) o.drift = 3.;
+        }
+        const Settings before = conditions();
+        const Settle s = measure_settling(topology, open_gpu(), o, progress);
+        s.save(dir);
+        save_settings(dir, "settle_settings", before);
+        std::printf("\nWarm-up after %.1f s of sleep\n  %-17s %12s %12s   %s\n", o.idle, "load", "steady pass",
+                    "first pass", "steady after");
+        for (const auto& w : s.warm_ups)
+        {
+            std::printf("  %-17s %9.2f ms %11.2fx   ", w.load.c_str(), w.steady_seconds * 1e3, w.first_slowdown);
+            if (w.settled_after)
+                std::printf("%.0f ms (within %.0f%%)\n", *w.settled_after * 1e3, 100. * w.band);
+            else
+                std::printf("cannot tell: moves by %.0f%% even at the end\n", 100. * w.band);
+        }
+        std::printf("\nSleeping between two passes: how much slower is the next one?\n");
+        for (size_t i = 0; i < s.gaps.size(); i++)
+        {
+            const auto& g = s.gaps[i];
+            if (!i || g.load != s.gaps[i - 1].load) std::printf("%s  %-17s", i ? "\n" : "", g.load.c_str());
+            std::printf("  %g ms: x%.2f", g.gap * 1e3, g.slowdown);
+        }
+        std::printf("\n\nA load compared with itself (should contain 0)\n");
+        for (const auto& x : s.same)
+            std::printf("  %-17s %+.2f%%, 95%% interval %+.2f%% to %+.2f%%\n", x.load.c_str(),
+                        100. * x.difference.relative, 100. * x.difference.low, 100. * x.difference.high);
+        if (s.drift.empty()) return;
+        std::printf("\nCPU and GPU copy together, GB/s\n  %6s %8s %8s %9s %9s %8s  %s\n", "second", "CPU", "GPU",
+                    "CPU MHz", "GPU MHz", "watts", "GPU throttling");
+        for (size_t i = 0; i < s.drift.size(); i += i + 1 < 5 ? 1 : 5)
+        {
+            const auto& d = s.drift[i];
+            std::printf("  %6.0f %8.1f %8.1f %9.0f %9.0f %8.1f  %s\n", d.time, d.cpu_bytes_per_second * 1e-9,
+                        d.gpu_bytes_per_second.value_or(0.) * 1e-9, d.cpu_mhz.value_or(0.), d.gpu_mhz.value_or(0.),
+                        d.package_watts.value_or(0.), d.throttling.c_str());
+        }
+    }
+};
+}
+
+int
+main(int argc, char** argv)
+{
+    try
+    {
+        const std::string first = argc > 1 ? argv[1] : "";
+        if (first == "-h" || first == "--help" || first == "help")
+        {
+            std::cout << usage;
+            return 0;
+        }
+        const Options o = parse(argc, argv);
+        const bool all = o.command == "all";
+        if (!all && o.command != "inventory" && o.command != "counters" && o.command != "settle")
+            throw std::invalid_argument("unknown command " + o.command);
+        Session s(o);
+        if (o.use_gpu && !s.chosen) std::cerr << "no integrated GPU found: CPU only\n";
+        if (all || o.command == "inventory") s.inventory();
+        if (all || o.command == "counters") s.counters();
+        if (all || o.command == "settle") s.settle();
+        std::printf("\nresults in %s\n", s.dir.c_str());
+    }
+    catch (const std::invalid_argument& e)
+    {
+        std::cerr << "uma-bench: " << e.what() << "\n\n" << usage;
+        return 2;
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "uma-bench: " << e.what() << "\n";
+        return 1;
+    }
+}

@@ -1,0 +1,51 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <unistd.h>
+
+#include "uma_bench/topology.hpp"
+
+namespace uma_bench
+{
+inline void
+sleep_s(const double seconds)
+{
+    if (seconds > 0.) std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+}
+
+// The placements asked for, or by default all the cores of each type, one type at a time.
+inline std::vector<std::string>
+placements_or_all(const Topology& topology, std::vector<std::string> placements)
+{
+    if (placements.empty())
+        for (const auto& kind : topology.kinds())
+            placements.push_back(kind.name + ":0");
+    return placements;
+}
+
+// Memory large enough for the caches not to matter: 'times' the last-level cache, but at most a quarter of the DRAM.
+// Only the caches that 'cpus' can use count, if some are given.
+inline size_t
+beyond_caches(const Topology& topology, const size_t times, const std::vector<int>& cpus = {})
+{
+    size_t cache = 0;
+    for (const auto* level : { &topology.l2(), &topology.l3() })
+    {
+        size_t sum = 0;
+        for (const auto& c : *level)
+            if (cpus.empty() || std::any_of(cpus.begin(), cpus.end(),
+                                            [&](const int cpu)
+                                            { return std::find(c.cpus.begin(), c.cpus.end(), cpu) != c.cpus.end(); }))
+                sum += c.bytes;
+        cache = std::max(cache, sum);
+    }
+    if (!cache) cache = 16u << 20; // Arm boards do not always declare their caches
+    const size_t dram = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
+    return std::min(cache * times, dram / 4);
+}
+}

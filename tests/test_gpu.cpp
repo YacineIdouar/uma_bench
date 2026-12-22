@@ -1,0 +1,64 @@
+// The GPU kernels write what they should, and their times make sense. Skipped without an integrated GPU.
+#include <cstdio>
+
+#include "check.hpp"
+#include "uma_bench/gpu.hpp"
+
+using namespace uma_bench;
+
+int
+main()
+{
+    const Gpu_info* chosen = nullptr;
+    const auto gpus = list_gpus();
+    for (const auto& g : gpus)
+        if (g.integrated && !chosen) chosen = &g;
+    if (!chosen)
+    {
+        Gpu_info invented;
+        invented.name = "none";
+        CHECK_THROWS(Gpu(invented));
+        std::puts("no integrated GPU: test skipped");
+        return failures ? 1 : skipped;
+    }
+    CHECK(chosen->timestamp_bits > 0 && chosen->timestamp_period > 0. && !chosen->memory_types.empty());
+
+    for (const unsigned groups : { 1u, 37u, 1024u }) // 37: the last turn of the loop is not complete
+    {
+        Gpu_options small;
+        small.bytes = 8u << 20;
+        small.groups = groups;
+        Gpu gpu(*chosen, small);
+        CHECK(gpu.bytes() == small.bytes);
+        if (gpu.memory_type().host_visible) CHECK(gpu.verify());
+    }
+    Gpu gpu(*chosen);
+    for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
+    {
+        const Run r = gpu.run(op, 10);
+        CHECK(r.passes.size() == 1 && r.passes[0].size() == 10);
+        CHECK(r.bytes == 10. * (double)gpu.bytes());
+        CHECK(r.passes[0][0].start == 0.);
+        for (size_t i = 1; i < 10; i++) // launches must not overlap: their times would count twice
+            CHECK(r.passes[0][i].start >= r.passes[0][i - 1].start + r.passes[0][i - 1].seconds - 1e-6);
+        CHECK(r.bytes_per_second() > 1e8 && r.bytes_per_second() < 1e13);
+    }
+    CHECK(gpu.run(Gpu_op::COPY, 1).passes[0].size() == 1);
+    gpu.set_compute_iterations(2000);
+    gpu.run_for(Gpu_op::COMPUTE, 0.1);
+    const double once = gpu.run(Gpu_op::COMPUTE, 20).seconds;
+    gpu.set_compute_iterations(8000);
+    const Run longer = gpu.run(Gpu_op::COMPUTE, 20);
+    CHECK(longer.seconds > 2. * once && longer.bytes == 0.);
+    const Run timed = gpu.run_for(Gpu_op::COPY, 0.1);
+    CHECK(timed.seconds > 0.05 && timed.seconds < 1.);
+    CHECK_THROWS(gpu.run(Gpu_op::READ, 0));
+    CHECK_THROWS(gpu.run_for(Gpu_op::READ, 0.));
+    Gpu_options wrong;
+    wrong.memory_type = 1000;
+    CHECK_THROWS(Gpu(*chosen, wrong));
+    wrong = {};
+    wrong.groups = 0;
+    CHECK_THROWS(Gpu(*chosen, wrong));
+    return failures != 0;
+}

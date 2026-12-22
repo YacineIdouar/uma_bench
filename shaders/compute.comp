@@ -1,0 +1,26 @@
+#version 450
+
+// Arithmetic only, one small write per thread at the end: loads the power and the clocks of the GPU, not the DRAM.
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer Data
+{
+    vec4 data[];
+};
+
+layout(push_constant) uniform Push
+{
+    uint n;
+    uint iterations;
+}
+pc;
+
+void
+main()
+{
+    vec4 v = vec4(gl_GlobalInvocationID.x) * 1e-3 + 0.5;
+    for (uint i = 0; i < pc.iterations; i++)
+        v = v * 0.99991 + 0.00007;
+    data[gl_GlobalInvocationID.x % pc.n] = v + 1.; // positive, like the rest of the data
+}

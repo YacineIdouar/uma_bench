@@ -1,0 +1,549 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+#include <vulkan/vulkan.h>
+
+#include "clock.hpp"
+#include "gpu_common.hpp"
+#include "shaders/compute_spv.hpp"
+#include "shaders/load_spv.hpp"
+
+namespace uma_bench
+{
+namespace
+{
+constexpr uint32_t group_size = 64; // local_size_x of the shaders
+constexpr size_t in_flight = 3;     // launches queued at the same time
+constexpr uint64_t timeout_ns = 20'000'000'000;
+
+void
+check(const VkResult r, const char* const what)
+{
+    if (r != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(r) + ")");
+}
+
+struct Instance
+{
+    VkInstance handle = VK_NULL_HANDLE;
+
+    Instance()
+    {
+        VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
+        app.pApplicationName = "uma_bench";
+        app.apiVersion = VK_API_VERSION_1_1;
+        VkInstanceCreateInfo info{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+        info.pApplicationInfo = &app;
+        check(vkCreateInstance(&info, nullptr, &handle), "vkCreateInstance()");
+    }
+    ~Instance() { vkDestroyInstance(handle, nullptr); }
+    Instance(const Instance&) = delete;
+    Instance& operator=(const Instance&) = delete;
+
+    std::vector<VkPhysicalDevice> devices() const
+    {
+        uint32_t n = 0;
+        check(vkEnumeratePhysicalDevices(handle, &n, nullptr), "vkEnumeratePhysicalDevices()");
+        std::vector<VkPhysicalDevice> v(n);
+        if (n) check(vkEnumeratePhysicalDevices(handle, &n, v.data()), "vkEnumeratePhysicalDevices()");
+        return v;
+    }
+};
+
+std::vector<VkQueueFamilyProperties>
+queue_families(const VkPhysicalDevice device)
+{
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &n, nullptr);
+    std::vector<VkQueueFamilyProperties> v(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &n, v.data());
+    return v;
+}
+
+// The family for the kernels: one that only computes if there is one. Returns -1 if none can compute.
+int
+compute_family(const std::vector<VkQueueFamilyProperties>& families)
+{
+    int found = -1;
+    for (size_t i = 0; i < families.size(); i++)
+    {
+        const VkQueueFlags f = families[i].queueFlags;
+        if (!(f & VK_QUEUE_COMPUTE_BIT)) continue;
+        if (!(f & VK_QUEUE_GRAPHICS_BIT)) return (int)i;
+        if (found < 0) found = (int)i;
+    }
+    return found;
+}
+
+Gpu_info
+describe(const VkPhysicalDevice device, const int index)
+{
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(device, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> extensions(n);
+    vkEnumerateDeviceExtensionProperties(device, nullptr, &n, extensions.data());
+    const auto has = [&](const char* const name)
+    {
+        return std::any_of(extensions.begin(), extensions.end(),
+                           [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
+    };
+
+    VkPhysicalDeviceSubgroupProperties subgroup{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+    VkPhysicalDeviceDrmPropertiesEXT drm{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT };
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
+    VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    properties.pNext = &subgroup;
+    const bool has_drm = has(VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
+    const bool has_pci = has(VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+    const auto add = [&](auto& s)
+    {
+        s.pNext = properties.pNext;
+        properties.pNext = &s;
+    };
+    if (has(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) add(driver);
+    if (has_drm) add(drm);
+    if (has_pci) add(pci);
+    vkGetPhysicalDeviceProperties2(device, &properties);
+
+    Gpu_info g;
+    const VkPhysicalDeviceProperties& p = properties.properties;
+    g.index = index;
+    g.name = p.deviceName;
+    g.driver = driver.driverName;
+    if (driver.driverInfo[0]) g.driver += std::string(", ") + driver.driverInfo;
+    g.integrated = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    g.vendor_id = p.vendorID;
+    g.device_id = p.deviceID;
+    g.subgroup_size = subgroup.subgroupSize;
+    if (has_drm && drm.hasRender) g.render_node = "renderD" + std::to_string(drm.renderMinor);
+    if (has_pci)
+    {
+        char text[32];
+        std::snprintf(text, sizeof(text), "%04x:%02x:%02x.%01x", pci.pciDomain, pci.pciBus, pci.pciDevice,
+                      pci.pciFunction);
+        g.pci = text;
+    }
+    const auto families = queue_families(device);
+    const int family = compute_family(families);
+    g.compute_queue = family >= 0 && !(families[(size_t)family].queueFlags & VK_QUEUE_GRAPHICS_BIT);
+    g.timestamp_period = p.limits.timestampPeriod;
+    g.timestamp_bits = family >= 0 ? families[(size_t)family].timestampValidBits : 0;
+
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(device, &memory);
+    for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
+    {
+        const VkMemoryPropertyFlags f = memory.memoryTypes[i].propertyFlags;
+        Gpu_memory_type t;
+        t.index = (int)i;
+        t.heap_bytes = memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size;
+        t.device_local = f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        t.host_visible = f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        t.host_coherent = f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        t.host_cached = f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        g.memory_types.push_back(t);
+    }
+    return g;
+}
+
+bool
+is_usable(const VkPhysicalDevice device)
+{
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(device, &p);
+    return p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && p.apiVersion >= VK_API_VERSION_1_1 &&
+           compute_family(queue_families(device)) >= 0;
+}
+
+struct Push
+{
+    uint32_t n;
+    uint32_t iterations;
+};
+}
+
+std::vector<Gpu_info>
+list_gpus()
+{
+    std::vector<Gpu_info> v;
+    std::unique_ptr<Instance> instance;
+    try
+    {
+        instance.reset(new Instance);
+    }
+    catch (const std::runtime_error&) // no driver on this machine
+    {
+        return v;
+    }
+    for (const VkPhysicalDevice d : instance->devices())
+        if (is_usable(d)) v.push_back(describe(d, (int)v.size()));
+    return v;
+}
+
+const char*
+to_string(const Gpu_op op)
+{
+    return gpu_op_name(op);
+}
+
+Traffic
+expected_traffic(const Gpu_op op, const double bytes)
+{
+    return gpu_traffic(op, bytes);
+}
+
+struct Gpu::Impl
+{
+    struct Slot
+    {
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+
+    Gpu_info info;
+    Gpu_memory_type type;
+    size_t bytes = 0;
+    uint32_t groups = 0;
+    uint32_t iterations = 1000;
+
+    Instance instance;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline pipelines[4] = {}; // indexed by Gpu_op
+    VkCommandPool command_pool = VK_NULL_HANDLE;
+    VkQueryPool queries = VK_NULL_HANDLE;
+    Slot slots[in_flight];
+
+    ~Impl()
+    {
+        if (!device) return;
+        vkDeviceWaitIdle(device);
+        for (const auto& s : slots)
+            vkDestroyFence(device, s.fence, nullptr);
+        vkDestroyQueryPool(device, queries, nullptr);
+        vkDestroyCommandPool(device, command_pool, nullptr);
+        for (const auto p : pipelines)
+            vkDestroyPipeline(device, p, nullptr);
+        vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
+        vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+        vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
+        vkDestroyBuffer(device, buffer, nullptr);
+        vkFreeMemory(device, memory, nullptr);
+        vkDestroyDevice(device, nullptr);
+    }
+
+    void open(const Gpu_info& wanted)
+    {
+        int index = 0;
+        for (const VkPhysicalDevice d : instance.devices())
+        {
+            if (!is_usable(d)) continue;
+            info = describe(d, index++);
+            if (info.index != wanted.index) continue;
+            if (info.name != wanted.name) break;
+            physical = d;
+            break;
+        }
+        if (!physical) throw std::runtime_error("the GPU '" + wanted.name + "' is not there any more");
+        if (!info.timestamp_bits) throw std::runtime_error("the GPU '" + info.name + "' cannot time its kernels");
+
+        const float priority = 1.f;
+        VkDeviceQueueCreateInfo queue_info{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+        queue_info.queueFamilyIndex = (uint32_t)compute_family(queue_families(physical));
+        queue_info.queueCount = 1;
+        queue_info.pQueuePriorities = &priority;
+        VkDeviceCreateInfo device_info{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+        device_info.queueCreateInfoCount = 1;
+        device_info.pQueueCreateInfos = &queue_info;
+        check(vkCreateDevice(physical, &device_info, nullptr, &device), "vkCreateDevice()");
+        vkGetDeviceQueue(device, queue_info.queueFamilyIndex, 0, &queue);
+
+        VkCommandPoolCreateInfo pool_info{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pool_info.queueFamilyIndex = queue_info.queueFamilyIndex;
+        check(vkCreateCommandPool(device, &pool_info, nullptr, &command_pool), "vkCreateCommandPool()");
+        VkCommandBuffer commands[in_flight];
+        VkCommandBufferAllocateInfo alloc{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        alloc.commandPool = command_pool;
+        alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc.commandBufferCount = in_flight;
+        check(vkAllocateCommandBuffers(device, &alloc, commands), "vkAllocateCommandBuffers()");
+        const VkFenceCreateInfo fence_info{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        for (size_t i = 0; i < in_flight; i++)
+        {
+            slots[i].commands = commands[i];
+            check(vkCreateFence(device, &fence_info, nullptr, &slots[i].fence), "vkCreateFence()");
+        }
+        VkQueryPoolCreateInfo query_info{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        query_info.queryCount = 2 * in_flight;
+        check(vkCreateQueryPool(device, &query_info, nullptr, &queries), "vkCreateQueryPool()");
+    }
+
+    void allocate(const Gpu_options& o)
+    {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(physical, &p);
+        // whole vec4, the same number in both halves
+        bytes = std::min<size_t>(o.bytes, p.limits.maxStorageBufferRange) / 4096 * 4096;
+        if (!bytes) throw std::invalid_argument("Gpu: the memory must be at least 4096 bytes");
+        groups = std::min(o.groups, p.limits.maxComputeWorkGroupCount[0]);
+        if (!groups) throw std::invalid_argument("Gpu: 0 work groups");
+
+        VkBufferCreateInfo buffer_info{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        buffer_info.size = bytes;
+        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        check(vkCreateBuffer(device, &buffer_info, nullptr, &buffer), "vkCreateBuffer()");
+        VkMemoryRequirements needs;
+        vkGetBufferMemoryRequirements(device, buffer, &needs);
+        int best = -1, best_score = -1;
+        for (const auto& t : info.memory_types)
+        {
+            if (!(needs.memoryTypeBits & (1u << t.index))) continue;
+            if (o.memory_type >= 0 && o.memory_type != t.index) continue;
+            const int score = 4 * t.device_local + 2 * (t.host_visible && t.host_coherent) + !t.host_cached;
+            if (score > best_score)
+            {
+                best = t.index;
+                best_score = score;
+            }
+        }
+        if (best < 0) throw std::invalid_argument("Gpu: no usable memory of type " + std::to_string(o.memory_type));
+        type = info.memory_types[(size_t)best];
+        VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        alloc.allocationSize = needs.size;
+        alloc.memoryTypeIndex = (uint32_t)best;
+        check(vkAllocateMemory(device, &alloc, nullptr, &memory), "vkAllocateMemory()");
+        check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory()");
+    }
+
+    void build_pipelines()
+    {
+        VkDescriptorSetLayoutBinding binding{};
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo set_info{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        set_info.bindingCount = 1;
+        set_info.pBindings = &binding;
+        check(vkCreateDescriptorSetLayout(device, &set_info, nullptr, &set_layout), "vkCreateDescriptorSetLayout()");
+        const VkDescriptorPoolSize size{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+        VkDescriptorPoolCreateInfo pool_info{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        pool_info.maxSets = 1;
+        pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &size;
+        check(vkCreateDescriptorPool(device, &pool_info, nullptr, &descriptor_pool), "vkCreateDescriptorPool()");
+        VkDescriptorSetAllocateInfo alloc{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        alloc.descriptorPool = descriptor_pool;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &set_layout;
+        check(vkAllocateDescriptorSets(device, &alloc, &set), "vkAllocateDescriptorSets()");
+        const VkDescriptorBufferInfo range{ buffer, 0, VK_WHOLE_SIZE };
+        VkWriteDescriptorSet write{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        write.dstSet = set;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &range;
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+        const VkPushConstantRange push{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push) };
+        VkPipelineLayoutCreateInfo layout_info{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        layout_info.setLayoutCount = 1;
+        layout_info.pSetLayouts = &set_layout;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push;
+        check(vkCreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout()");
+
+        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY, Gpu_op::COMPUTE })
+        {
+            const bool compute = op == Gpu_op::COMPUTE;
+            VkShaderModuleCreateInfo module_info{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+            module_info.codeSize = compute ? sizeof(shaders::compute_spv) : sizeof(shaders::load_spv);
+            module_info.pCode = (const uint32_t*)(compute ? shaders::compute_spv : shaders::load_spv);
+            VkShaderModule module;
+            check(vkCreateShaderModule(device, &module_info, nullptr, &module), "vkCreateShaderModule()");
+            const uint32_t constant = (uint32_t)op;
+            const VkSpecializationMapEntry entry{ 0, 0, sizeof(constant) };
+            const VkSpecializationInfo constants{ 1, &entry, sizeof(constant), &constant };
+            VkComputePipelineCreateInfo pipeline{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+            pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            pipeline.stage.module = module;
+            pipeline.stage.pName = "main";
+            pipeline.stage.pSpecializationInfo = compute ? nullptr : &constants;
+            pipeline.layout = pipeline_layout;
+            const VkResult r =
+              vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pipelines[(size_t)op]);
+            vkDestroyShaderModule(device, module, nullptr);
+            check(r, "vkCreateComputePipelines()");
+        }
+    }
+
+    void record(const size_t slot, const Gpu_op op)
+    {
+        const VkCommandBuffer c = slots[slot].commands;
+        const uint32_t query = 2 * (uint32_t)slot;
+        const VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer()");
+        vkCmdResetQueryPool(c, queries, query, 2);
+        // the previous launch must be over before this one starts, and before the clock is read
+        VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[(size_t)op]);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+        const Push push{ (uint32_t)(bytes / 16), iterations };
+        vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, query);
+        vkCmdDispatch(c, groups, 1, 1);
+        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, query + 1);
+        // the CPU may read the result once the fence is signalled
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0,
+                             nullptr, 0, nullptr);
+        check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
+    }
+
+    Run execute(const Gpu_op op, const size_t passes, const double seconds)
+    {
+        for (size_t s = 0; s < in_flight; s++)
+            record(s, op);
+        const uint64_t mask = info.timestamp_bits >= 64 ? ~0ull : (1ull << info.timestamp_bits) - 1;
+        uint64_t origin = 0;
+        std::vector<Pass> done;
+        const auto collect = [&](const size_t slot)
+        {
+            check(vkWaitForFences(device, 1, &slots[slot].fence, VK_TRUE, timeout_ns), "vkWaitForFences()");
+            check(vkResetFences(device, 1, &slots[slot].fence), "vkResetFences()");
+            uint64_t t[2];
+            check(vkGetQueryPoolResults(device, queries, 2 * (uint32_t)slot, 2, sizeof(t), t, sizeof(t[0]),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                  "vkGetQueryPoolResults()");
+            if (done.empty()) origin = t[0];
+            const double tick = info.timestamp_period * 1e-9; // the counter wraps: only differences make sense
+            done.push_back({ (double)((t[0] - origin) & mask) * tick, (double)((t[1] - t[0]) & mask) * tick });
+        };
+        const double begin = now_s();
+        size_t submitted = 0;
+        while (passes ? submitted < passes : now_s() < begin + seconds)
+        {
+            const size_t slot = submitted % in_flight;
+            if (submitted >= in_flight) collect(slot);
+            VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            submit.commandBufferCount = 1;
+            submit.pCommandBuffers = &slots[slot].commands;
+            check(vkQueueSubmit(queue, 1, &submit, slots[slot].fence), "vkQueueSubmit()");
+            submitted++;
+        }
+        while (done.size() < submitted)
+            collect(done.size() % in_flight);
+
+        Run r;
+        r.seconds = done.back().start + done.back().seconds;
+        if (op != Gpu_op::COMPUTE) r.bytes = (double)bytes * (double)done.size();
+        r.passes.push_back(std::move(done));
+        return r;
+    }
+};
+
+Gpu::Gpu(const Gpu_info& info, const Gpu_options& options)
+  : impl(new Impl)
+{
+    impl->open(info);
+    impl->allocate(options);
+    impl->build_pipelines();
+    impl->execute(Gpu_op::WRITE, 1, 0.); // the memory now exists, with data that does not compress
+}
+
+Gpu::~Gpu() = default;
+
+Run
+Gpu::run(const Gpu_op op, const size_t passes)
+{
+    if (!passes) throw std::invalid_argument("Gpu::run: 0 passes");
+    return impl->execute(op, passes, 0.);
+}
+
+Run
+Gpu::run_for(const Gpu_op op, const double seconds)
+{
+    if (!(seconds > 0.)) throw std::invalid_argument("Gpu::run_for: the duration must be positive");
+    return impl->execute(op, 0, seconds);
+}
+
+void
+Gpu::set_compute_iterations(const uint32_t n)
+{
+    impl->iterations = std::max(1u, n);
+}
+
+uint32_t
+Gpu::compute_iterations() const
+{
+    return impl->iterations;
+}
+
+bool
+Gpu::verify()
+{
+    if (!impl->type.host_visible || !impl->type.host_coherent) return false;
+    void* mapped = nullptr;
+    check(vkMapMemory(impl->device, impl->memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
+    const float* const data = (const float*)mapped;
+    const size_t n = impl->bytes / 16, half = n / 2;
+    // the same formula as in shaders/load.comp; a prime step visits every group and every thread of a group
+    const auto expected = [](const size_t i) { return (float)i * 1.0001f + 1.f; };
+    std::string wrong;
+    const auto compare = [&](const char* const op, const size_t to, const size_t from, const size_t count)
+    {
+        for (size_t k = 0; k <= count && wrong.empty(); k += 997)
+        {
+            const size_t i = std::min(k, count - 1);
+            const float got = data[4 * (to + i)], want = expected(from + i);
+            if (std::fabs(got - want) > 1e-5f * want)
+                wrong = std::string("the GPU kernel '") + op + "' wrote " + std::to_string(got) + " instead of " +
+                        std::to_string(want) + " at index " + std::to_string(to + i);
+        }
+    };
+    impl->execute(Gpu_op::WRITE, 1, 0.);
+    compare("write", 0, 0, n);
+    impl->execute(Gpu_op::READ, 1, 0.);
+    compare("read", 0, 0, n); // must leave the memory as it was
+    impl->execute(Gpu_op::COPY, 1, 0.);
+    compare("copy", half, 0, half);
+    impl->execute(Gpu_op::WRITE, 1, 0.);
+    vkUnmapMemory(impl->device, impl->memory);
+    if (!wrong.empty()) throw std::runtime_error(wrong);
+    return true;
+}
+
+const Gpu_info&
+Gpu::info() const
+{
+    return impl->info;
+}
+
+size_t
+Gpu::bytes() const
+{
+    return impl->bytes;
+}
+
+const Gpu_memory_type&
+Gpu::memory_type() const
+{
+    return impl->type;
+}
+}
