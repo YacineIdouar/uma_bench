@@ -82,6 +82,6 @@ CMake options: `BUILD_SHARED_LIBS`, `UMA_BENCH_VULKAN` (OFF: CPU only), `UMA_BEN
 - **Bytes** are those that a kernel touches: a copy of *n* bytes touches 2*n*.
 - **A normal CPU write** may or may not read the line first, depending on the core and on the load. Use the
   non-temporal kernels (`WRITE_NT`, `COPY_NT`) when the traffic must be known.
-- **Counters** exist for Intel laptop and desktop chips only for now. Elsewhere B1 stops with a message; B0 and B2 run.
-- **Arm**: the kernels compile, but nothing has run on an Arm machine yet.
+- **Counters** exist for Intel laptop and desktop chips only for now. Elsewhere B1 is skipped; B0 and B2 run.
+- **Arm**: B0 has run on a Jetson Orin, where the GPU kernels give the right results. The rest has not run on Arm yet.
 - With several GPUs, Vulkan also wakes the discrete one. `VK_LOADER_DRIVERS_SELECT='*intel*'` avoids it.

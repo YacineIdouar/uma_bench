@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -97,6 +98,16 @@ join(const std::vector<int>& v)
     std::string s;
     for (const int x : v)
         s += (s.empty() ? "" : " ") + std::to_string(x);
+    return s;
+}
+
+// "-" for what this machine cannot measure: a zero would look like a result.
+std::string
+text(const std::optional<double>& value, const int decimals, const double scale = 1.)
+{
+    if (!value) return "-";
+    char s[32];
+    std::snprintf(s, sizeof(s), "%.*f", decimals, *value * scale);
     return s;
 }
 
@@ -246,9 +257,9 @@ struct Session
         for (size_t i = 0; i < s.drift.size(); i += i + 1 < 5 ? 1 : 5)
         {
             const auto& d = s.drift[i];
-            std::printf("  %6.0f %8.1f %8.1f %9.0f %9.0f %8.1f  %s\n", d.time, d.cpu_bytes_per_second * 1e-9,
-                        d.gpu_bytes_per_second.value_or(0.) * 1e-9, d.cpu_mhz.value_or(0.), d.gpu_mhz.value_or(0.),
-                        d.package_watts.value_or(0.), d.throttling.c_str());
+            std::printf("  %6.0f %8.1f %8s %9s %9s %8s  %s\n", d.time, d.cpu_bytes_per_second * 1e-9,
+                        text(d.gpu_bytes_per_second, 1, 1e-9).c_str(), text(d.cpu_mhz, 0).c_str(),
+                        text(d.gpu_mhz, 0).c_str(), text(d.package_watts, 1).c_str(), d.throttling.c_str());
         }
     }
 };
@@ -272,7 +283,10 @@ main(int argc, char** argv)
         Session s(o);
         if (o.use_gpu && !s.chosen) std::cerr << "no integrated GPU found: CPU only\n";
         if (all || o.command == "inventory") s.inventory();
-        if (all || o.command == "counters") s.counters();
+        if (all && !Counters().has_dram())
+            std::printf("\nB1 skipped: this machine has no DRAM counter to check\n");
+        else if (all || o.command == "counters")
+            s.counters();
         if (all || o.command == "settle") s.settle();
         std::printf("\nresults in %s\n", s.dir.c_str());
     }

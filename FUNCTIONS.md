@@ -71,7 +71,7 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`), 
   them.
 - **On the laptop:** the counters are right within 1.5%. But the six P-cores together read only a third of the lines before a
   plain write, while the E-cores read them all. The same C code therefore costs 1.5 times more traffic on the E-cores.
-- **Throws an exception** if the machine has no DRAM counter.
+- **Throws an exception** if the machine has no DRAM counter. `uma-bench all` then skips B1 and goes on with B2.
 
 | Option (`Counter_check_options`) | Default | Change it to |
 |---|---|---|
@@ -321,4 +321,5 @@ previous results of the machine.
   GPU groups. B6 needs a rate that can be set.
 - **Split the counted traffic** between the CPU and the GPU. Each side's traffic must be computed with `expected_traffic()`.
 - **Count DRAM traffic outside Intel laptop and desktop chips.** The clock of the GPU is also read on Intel only.
-- **Promise anything on Arm.** The kernels compile, but none has run on an Arm machine.
+- **Promise much on Arm.** B0 has run on a Jetson Orin, where the GPU kernels give the right results. The rest has not run on
+  Arm yet.
