@@ -213,6 +213,48 @@ UMA_BENCH_EXPORT Bandwidth
 measure_bandwidth(const Topology& topology, Gpu* gpu, const Bandwidth_options& options = {},
                   const Progress& progress = {});
 
+// ----------------------------------------------------------------------- where do the caches end, when nothing declares them?
+struct Latency_options
+{
+    bool everywhere = false;       // also on the cores whose caches are declared, to compare
+    double seconds = 0.005;        // of each measure
+    size_t rounds = 3;             // all the measures, this many times; the median is kept
+    size_t largest = 128u << 20;   // bytes of the largest window
+};
+
+struct Cache_latency
+{
+    struct Point // the time of a read whose place depends on the previous one, at random in a window
+    {
+        std::string device; // "cpu P:1": one core. "cpu P:0": all of them at once, each one in its own window. "gpu"
+        size_t window = 0;  // bytes
+        double ns = 0.;
+    };
+    struct Level
+    {
+        std::string device;   // "cpu P" or "gpu"
+        std::string name;     // "L1", "L2"... then "DRAM"
+        size_t bytes = 0;     // that one core can keep in it, about: one cache. 0 for the DRAM
+        size_t share = 0;     // the same, for each core when all those of this type work: less if they share the cache
+        double ns = 0.;
+    };
+    std::vector<Point> points; // by device, then from the smallest window to the largest
+    std::vector<Level> levels; // by device, then from the L1 to the DRAM
+
+    UMA_BENCH_EXPORT void save(const std::string& dir) const; // cache_latency.csv, cache_latency_levels.csv
+};
+
+// The analysis alone, on the points of one device: the windows between which the latency hardly changes. A cache ends
+// where about half of the reads miss it. 'all': the points of the same cores when they all work, for 'share'.
+UMA_BENCH_EXPORT std::vector<Cache_latency::Level>
+find_latency_levels(const std::vector<Cache_latency::Point>& one, const std::vector<Cache_latency::Point>& all = {});
+
+// On the GPU, and on each type of cores that has a cache without a declared size. The others are not measured, unless
+// 'everywhere' is set. 'gpu' may be null.
+UMA_BENCH_EXPORT Cache_latency
+measure_cache_latency(const Topology& topology, Gpu* gpu, const Latency_options& options = {},
+                      const Progress& progress = {});
+
 // ------------------------------------------------------------------------------------ B3, caches: how fast is each level?
 struct Cache_options
 {
@@ -239,6 +281,7 @@ struct Cache_bandwidth // in bytes that the program reads or writes, per second,
         // Size of one cache. If it was found: the largest window before the bandwidth falls, which is only an estimate; for
         // a CPU, that is the part of one thread.
         size_t bytes = 0;
+        bool by_latency = false; // not declared, but found by use_latency(): 'bytes' is then the size of one cache
         size_t threads = 0;    // CPU: fewer than the placement if the level above would hold everything. GPU: 0
         size_t window = 0;     // of the measure
         double read = 0., write = 0.;
@@ -272,6 +315,11 @@ find_cache_levels(const std::vector<Cache_bandwidth::Point>& points);
 // the windows, and often below the real size: a cache loses data before it is full.
 UMA_BENCH_EXPORT std::optional<Cache_bandwidth::Possible>
 find_possible_cache(const std::vector<Cache_bandwidth::Point>& points, size_t known);
+
+// Replaces the levels that were found in the bandwidth by those of the latency, which also sees two caches that are equally
+// fast. The bandwidths come from the points that are already there. The declared levels do not change.
+UMA_BENCH_EXPORT void
+use_latency(Cache_bandwidth& result, const Cache_latency& latency, const Topology& topology);
 
 // 'gpu' may be null: CPU only. Its memory limits the largest window.
 UMA_BENCH_EXPORT Cache_bandwidth

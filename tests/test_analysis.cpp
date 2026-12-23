@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 #include "check.hpp"
@@ -205,6 +206,107 @@ main()
     CHECK(!search(2., sharp, 0.02, 96u << 20, 96u << 20)); // the windows stop before its end
     const std::vector<Cache_bandwidth::Point> single = { { "gpu", 1024, 1e9, 1e9 } };
     CHECK(!find_possible_cache({}, 1024) && !find_possible_cache(single, 1024) && !find_possible_cache(single, 0));
+
+    // latency: what the sweep gave on a Core Ultra 7 165H, whose real sizes are known. 2, 3, 4, 6... KB
+    const std::vector<double> p_one = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 1.1, 1.2, 3.7, 3.6, 3.7, 3.7, 3.7, 3.7,
+        3.7, 3.7, 3.7, 3.8, 8.6, 16.9, 16.5, 28.1, 27.1, 17.8, 24.7, 72.9, 94.6, 116.5, 126.8, 128.3,
+        129.7 };
+    const std::vector<double> p_all = { 1.2, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 3.6, 3.6, 3.6, 3.6, 3.6, 3.6,
+        3.6, 3.6, 3.6, 3.7, 4.1, 18.9, 24.6, 77.0, 115.7, 109.1, 116.6 };
+    const std::vector<double> e_one = { 1.1, 1.1, 1.1, 1.1, 1.0, 1.0, 1.1, 1.1, 1.1, 7.0, 7.2, 6.8, 6.6, 6.6, 6.6, 6.5,
+        7.0, 7.4, 7.7, 8.2, 9.4, 21.3, 24.1, 23.2, 27.4, 60.3, 76.1, 138.4, 146.4, 128.6, 138.3, 129.9,
+        133.8 };
+    const std::vector<double> e_all = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2,
+        7.7, 26.9, 28.5, 31.2, 25.8, 57.1, 78.9, 104.6, 117.5, 196.1, 153.8 };
+    const std::vector<double> lpe_one = { 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.3, 8.1, 8.0, 8.1, 8.1, 8.1, 8.1, 8.1,
+        8.1, 8.1, 8.1, 8.1, 17.1, 153.8, 158.6, 161.0, 162.7, 160.4, 156.1, 159.5, 159.5, 160.4, 159.2, 160.9,
+        158.7 };
+    const std::vector<double> gpu_one = { 79.2, 79.5, 87.2, 80.2, 93.6, 81.6, 82.4, 94.3, 86.2, 89.8, 93.5, 93.4, 99.9, 117.8, 144.6, 142.4,
+        143.4, 139.2, 139.8, 138.3, 138.3, 145.1, 150.8, 270.4, 322.0, 319.7, 321.8, 321.4, 326.7, 325.1, 324.1, 317.9,
+        329.5 };
+    const auto latency_curve = [](const std::string& device, const std::vector<double>& ns)
+    {
+        std::vector<Cache_latency::Point> points;
+        for (size_t i = 0; i < ns.size(); i++)
+            points.push_back({ device, (size_t)(i % 2 ? 3072 : 2048) << i / 2, ns[i] });
+        return points;
+    };
+    auto found = find_latency_levels(latency_curve("cpu P:1", p_one), latency_curve("cpu P:0", p_all));
+    CHECK(found.size() == 4 && found[0].device == "cpu P" && found[3].name == "DRAM" &&
+          std::fabs(found[3].ns / 128. - 1.) < 0.05);
+    CHECK(found.size() == 4 && found[0].bytes == 48u << 10 && found[1].bytes == 2u << 20 && found[2].bytes == 24u << 20);
+    CHECK(found.size() == 4 && found[1].share == 2u << 20 && found[2].share >= 4u << 20 &&
+          found[2].share <= 6u << 20); // one L2 per core; 24 MB for 6 cores
+    found = find_latency_levels(latency_curve("cpu E:1", e_one), latency_curve("cpu E:0", e_all));
+    CHECK(found.size() == 4 && found[0].bytes == 32u << 10 && found[1].bytes == 2u << 20);
+    CHECK(found.size() == 4 && found[1].share == 512u << 10 && found[2].share >= 3u << 20 &&
+          found[2].share <= 4u << 20); // 2 MB for 4 cores; 24 MB for 8 cores
+    found = find_latency_levels(latency_curve("cpu LPE:1", lpe_one)); // no L3
+    CHECK(found.size() == 3 && found[0].bytes == 32u << 10 && found[1].bytes == 2u << 20 && found[1].share == 2u << 20);
+    found = find_latency_levels(latency_curve("gpu", gpu_one));
+    CHECK(found.size() == 3 && found[0].bytes >= 128u << 10 && found[0].bytes <= 192u << 10 && found[1].bytes == 4u << 20);
+    CHECK(find_latency_levels({}).empty() && find_latency_levels(latency_curve("gpu", { 5., 5., 5., 5. })).empty());
+    // the bandwidth sees one cache where there are two, equally fast: the latency gives both
+    {
+        Cache_bandwidth b;
+        for (size_t w = 1024; w <= 64u << 20; w *= 2)
+            for (const size_t x : { w, w + w / 2 })
+                b.points.push_back({ "gpu", x, x <= 4u << 20 ? 900e9 : 80e9, x <= 4u << 20 ? 500e9 : 70e9 });
+        b.levels = find_cache_levels(b.points);
+        CHECK(b.levels.size() == 1);
+        Cache_latency l;
+        l.levels = found = find_latency_levels(latency_curve("gpu", gpu_one));
+        use_latency(b, l, topology);
+        CHECK(b.levels.size() == 2 && b.levels[1].name == "L2" && b.levels[1].bytes == 4u << 20 && b.levels[1].by_latency);
+        CHECK(b.levels.size() == 2 && near(b.levels[0].read, 900e9) && near(b.levels[1].read, 900e9) && b.possible.empty());
+        b.levels[0].declared = true; // what the firmware says is not replaced
+        b.levels[0].bytes = 1;
+        use_latency(b, l, topology);
+        CHECK(b.levels.size() == 2 && b.levels[0].bytes == 1);
+    }
+    // only the size of the L3 is unknown: it is guessed, and the declared L1 and L2 stay. If all are declared, nothing changes
+    {
+        std::ifstream in(std::string(TEST_DATA) + "/core_ultra_7_165h.xml");
+        std::string xml((std::istreambuf_iterator<char>(in)), {});
+        const std::string size = "cache_size=\"25165824\"";
+        CHECK(xml.find(size) != std::string::npos);
+        xml.replace(xml.find(size), size.size(), "cache_size=\"0\"");
+        std::ofstream("l3_unknown.xml") << xml;
+        const Topology unknown = Topology::from_xml("l3_unknown.xml");
+        CHECK(unknown.l3().size() == 1 && unknown.l3()[0].bytes == 0);
+
+        Cache_bandwidth b;
+        for (size_t w = 4096; w <= 64u << 20; w *= 2)
+        {
+            const double rate = w <= 48u << 10 ? 1500e9 : w <= 2u << 20 ? 500e9 : w <= 4u << 20 ? 200e9 : 70e9;
+            b.points.push_back({ "cpu P:0", w, rate, rate / 2. });
+        }
+        for (const size_t bytes : { 48u << 10, 2u << 20 })
+        {
+            Cache_bandwidth::Level x;
+            x.device = "cpu P:0";
+            x.name = bytes < 1u << 20 ? "L1" : "L2";
+            x.declared = true;
+            x.bytes = bytes;
+            b.levels.push_back(x);
+        }
+        Cache_latency l;
+        l.levels = find_latency_levels(latency_curve("cpu P:1", p_one), latency_curve("cpu P:0", p_all));
+        Cache_bandwidth same = b;
+        use_latency(same, l, topology);
+        CHECK(same.levels.size() == 2);
+        use_latency(b, l, unknown);
+        CHECK(b.levels.size() == 3 && b.levels[0].declared && b.levels[1].declared && b.levels[1].bytes == 2u << 20);
+        CHECK(b.levels.size() == 3 && b.levels[2].name == "L3" && b.levels[2].by_latency && !b.levels[2].declared &&
+              b.levels[2].bytes == 24u << 20 && near(b.levels[2].read, 200e9));
+
+        // every size is declared: nothing to sweep
+        Latency_options o;
+        o.seconds = 1e-4;
+        o.rounds = 1;
+        o.largest = 64u << 10;
+        CHECK(measure_cache_latency(topology, nullptr, o).points.empty());
+    }
 
     return failures != 0;
 }

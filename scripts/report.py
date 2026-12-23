@@ -17,6 +17,8 @@ CPU, GPU = "#0071c5", "#76b900"
 GPU_LINE = "#578a00"  # the same green, darker: thin lines on white
 BLUES = ["#f4f9fd", "#b9d9f0", "#5fa8dc", "#0071c5", "#003d6b"]
 KINDS = {"LPE": "LP E-cores", "all": "all the cores"}
+SYSTEM_CACHES = {"M1 Ultra": 96 * 2**20}  # published sizes: used instead of the estimate, if the curves show a step near it
+OWN_CACHE = 2.5  # times. A system cache is little faster than the DRAM: after a larger fall, it was a cache of the device itself
 
 
 def rows(folder, name):
@@ -60,6 +62,69 @@ def grouped(items, key):
     return groups
 
 
+def fall(step):  # of the bandwidth, in times, for a line of cache_possible.csv
+    return max(step[f"{op}_bytes_per_s"] / step[f"dram_{op}_bytes_per_s"] for op in ("read", "write"))
+
+
+def cache_results(folder, machine):
+    """The lines of cache_levels.csv and of cache_possible.csv, and the system cache (SLC) as one more level, or None.
+
+    uma-bench numbers the levels that nothing declares in the order of the curve. Here, some of them get their real place:
+    - found in the bandwidth, the last one of a CPU that has an L3 is this L3, and a large fall in cache_possible.csv is the
+      last cache of the device;
+    - found in the latency, the last one of a GPU, or one more than a CPU has, may be a system cache if the bandwidth hardly
+      falls after it. If it does not fall at all, it is no cache: the latency also grows with the translation of addresses.
+      And a single type of cores is not enough: a system cache is behind all of them.
+    What remains there may be a system cache. There is only one in a machine: if the sizes do not agree, the clearest
+    fall is kept. Each line of cache_possible.csv gets a "verdict".
+    """
+    levels, steps = grouped(rows(folder, "cache_levels.csv"), "device"), rows(folder, "cache_possible.csv")
+    kinds = {k["name"]: set(k["cpus"]) for k in machine["core_kinds"]}
+
+    def as_level(step, name):
+        kind, count = step["device"].split()[-1].split(":") if step["device"] != "gpu" else ("", 0)
+        cpus = kinds.get(kind) or set().union(*kinds.values())
+        threads = int(count) or (len([c for c in machine["cores"] if cpus & set(c)]) if kind else 0)
+        window = step["bytes"] / max(1, threads)
+        return {**step, "level": name, "size": "found", "threads": threads, "window_bytes": window, "whole": step["bytes"],
+                "bytes": window}
+
+    for device, mine in levels.items():
+        cpus = kinds.get(device.split()[-1].split(":")[0], set())
+        if mine[-1]["size"] == "latency":
+            dram = [c for c in rows(folder, "cache_curves.csv") if c["device"] == device][-1]
+            has = 1 if device == "gpu" else 3 if any(cpus & set(c["cpus"]) for c in machine["l3"]) else 2
+            step = {**mine[-1], **{f"dram_{op}_bytes_per_s": dram[f"{op}_bytes_per_s"] for op in ("read", "write")}}
+            if len(mine) > has and fall(step) <= OWN_CACHE:
+                mine.pop()
+                if fall(step) > 1.05:
+                    steps.append(step)
+        if mine[-1]["size"] == "found" and any(cpus & set(c["cpus"]) for c in machine["l3"]):
+            mine[-1]["level"] = "L3"
+    for step in steps:
+        if fall(step) > OWN_CACHE:
+            mine = levels.setdefault(step["device"], [])
+            mine.append(as_level(step, f"L{len(mine) + 1}"))
+            step["verdict"] = f"its own last cache, called {mine[-1]['level']} above"
+    for step in steps:
+        alike = [s for s in steps if s["device"].split(":")[0] != step["device"].split(":")[0] and
+                 0.5 <= s["bytes"] / step["bytes"] <= 2]
+        if step.get("size") == "latency" and step["device"] != "gpu" and not alike and "verdict" not in step:
+            step["verdict"] = "not kept: only this type of cores sees it"
+    others = [s for s in steps if "verdict" not in s]
+    best = max(others, key=fall, default=None)
+    for step in others:
+        same = 0.5 <= step["bytes"] / best["bytes"] <= 2
+        step["verdict"] = "**system cache (SLC)**" if same else "not kept: another size than the clearest one"
+    system = best and as_level(best, "SLC")
+    size = next((size for name, size in SYSTEM_CACHES.items() if name in machine["cpu_model"]), None)
+    if system and size and 0.5 <= system["whole"] / size <= 2:
+        system.update(size="published", whole=size, window_bytes=size / max(1, system["threads"]))
+        for step in steps:
+            step["verdict"] = step["verdict"].replace("(SLC)**", f"(SLC)**, {size_text(size)} in the specifications")
+    return [level for mine in levels.values() for level in mine], steps, system
+
+
 def pyplot():
     try:
         import matplotlib
@@ -84,6 +149,16 @@ def pyplot():
         "xtick.major.pad": 2, "ytick.major.pad": 2, "ytick.alignment": "center",
         "pdf.fonttype": 42})  # publishers often refuse the default Type 3 fonts
     return plt
+
+
+def sharers(folder, machine):
+    """How many cores share a cache that nothing declares: {"cpu P": {"L2": 1, "L3": 8}}. When all the cores work, each one
+    has its part of a shared cache, but all of its own."""
+    count = {}
+    for level in rows(folder, "cache_latency_levels.csv"):
+        if level["bytes"] and level["bytes_each_when_all_work"]:
+            count.setdefault(level["device"], {})[level["level"]] = round(level["bytes"] / level["bytes_each_when_all_work"])
+    return count
 
 
 def device_name(device, only_kind=False):  # "cpu P:0" -> "P-cores", "cpu P:1" -> "1 P-core"
@@ -227,11 +302,12 @@ def size_text(count):
 
 
 def caches_figure(plt, folder, curves, levels):
-    from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator
+    from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullFormatter, NullLocator
 
     devices = grouped(curves, "device")
     only_kind = len({d.split(":")[0] for d in devices} - {"gpu"}) == 1
-    ticks = (12, 17, 22, 27) if len(devices) <= 4 else (12, 20, 28)
+    ticks = (12, 17, 22, 27) if len(devices) <= 4 else (12, 20, 28) if len(devices) <= 5 else (12, 24)
+    rates = [p[f"{op}_bytes_per_s"] for p in curves for op in ("read", "write")]
     fig, axes = plt.subplots(1, len(devices), figsize=(min(7, 1.75 * len(devices) + 0.4), 2.0), sharey=True, squeeze=False)
     for ax, (device, points) in zip(axes[0], devices.items()):
         color = GPU_LINE if device == "gpu" else CPU
@@ -239,17 +315,23 @@ def caches_figure(plt, folder, curves, levels):
         for column, style in (("read_bytes_per_s", "-"), ("write_bytes_per_s", (0, (3, 1.6)))):
             ax.plot(x, [p[column] / 1e9 for p in points], color=color, lw=1.2, ls=style)
         mine = [level for level in levels if level["device"] == device]
-        for level in mine:
+        for level, after in zip(mine, mine[1:] + [None]):
             if level["threads"] == max(m["threads"] for m in mine):  # with fewer threads, it is not on the curve
                 at = level["window_bytes"], level["read_bytes_per_s"] / 1e9
                 ax.plot(*at, "o", ms=3.2, color=color, mec=SURFACE, mew=0.5)
-                ax.annotate(level["level"], at, xytext=(1, 4), textcoords="offset points", fontsize=7.5)
+                below = level["write_bytes_per_s"] > 1.1 * level["read_bytes_per_s"]  # the other curve is just above
+                close = after and after["window_bytes"] < 32 * at[0] and after["read_bytes_per_s"] > 0.8 * at[1] * 1e9
+                ax.annotate(level["level"], at, xytext=(-1 if below else 0 if close else 1, -9 if below else 4),
+                            textcoords="offset points", fontsize=7.5, ha="right" if below else "center" if close else "left")
         ax.set_xscale("log", base=2)
         ax.set_yscale("log")
         ax.xaxis.set_major_locator(FixedLocator([2**i for i in ticks if x[0] <= 2**i <= x[-1]]))
         ax.xaxis.set_minor_locator(NullLocator())
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: size_text(v)))
+        if max(rates) < 100 * min(rates):  # or a single power of ten would have its number
+            ax.yaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.yaxis.set_minor_formatter(NullFormatter())
         ax.set_title(device_name(device, only_kind), pad=4)
     ax = axes[0][0]
     ax.plot([], [], color=INK, lw=1.2, label="read")
@@ -260,6 +342,46 @@ def caches_figure(plt, folder, curves, levels):
     fig.supxlabel("memory that each core, or the whole GPU, goes around", fontsize=8, y=0.02)
     fig.tight_layout(pad=0.3, w_pad=0.7)
     save(plt, fig, folder / "cache_curves.png")
+
+
+def latency_figure(plt, folder, points, levels):
+    from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter, NullLocator
+
+    curves = grouped(points, "device")
+    devices = [d for d in curves if not d.endswith(":0")]
+    fig, axes = plt.subplots(1, len(devices), figsize=(min(7, 1.75 * len(devices) + 0.4), 2.0), sharey=True, squeeze=False)
+    for ax, device in zip(axes[0], devices):
+        color, kind = GPU_LINE if device == "gpu" else CPU, device.split(":")[0]
+        x = [p["window_bytes"] for p in curves[device]]
+        ns = [min(p["ns"] for p in curves[device][i:]) for i in range(len(x))]  # like uma-bench: without the bursts
+        ax.plot(x, [p["ns"] for p in curves[device]], color=color, lw=1.2)
+        if kind + ":0" in curves:
+            ax.plot([p["window_bytes"] for p in curves[kind + ":0"]], [p["ns"] for p in curves[kind + ":0"]], color=color,
+                    lw=1.2, ls=(0, (3, 1.6)))
+        for level in levels:
+            if level["device"] == kind and level["bytes"]:
+                at = level["bytes"], ns[x.index(level["bytes"])]
+                ax.plot(*at, "o", ms=3.2, color=color, mec=SURFACE, mew=0.5)
+                ax.annotate(f"{level['level']}\n{size_text(level['bytes'])}", at, xytext=(2, -3), textcoords="offset points",
+                            fontsize=6.5, va="top", linespacing=1)
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        ax.xaxis.set_major_locator(FixedLocator([2**i for i in ((12, 19, 26) if len(devices) <= 5 else (12, 24))]))
+        ax.xaxis.set_minor_locator(NullLocator())
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: size_text(v)))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        ax.yaxis.set_minor_formatter(NullFormatter())
+        ax.set_title(device_name(kind + ":0") if device != "gpu" else "GPU", pad=4)
+    if len(devices) > 1:
+        ax = axes[0][0]
+        ax.plot([], [], color=INK, lw=1.2, label="one core")
+        ax.plot([], [], color=INK, lw=1.2, ls=(0, (3, 1.6)), label="all of them")
+        ax.legend(loc="upper left", frameon=False, fontsize=7, handlelength=2.2, borderaxespad=0.1, labelspacing=0.2)
+    axes[0][0].set_ylabel("ns per read")
+    axes[0][0].set_ylim(bottom=min(p["ns"] for p in points) / 5)  # room for the names under the curves
+    fig.supxlabel("memory where each core, or the GPU, reads at random", fontsize=8, y=0.02)
+    fig.tight_layout(pad=0.3, w_pad=0.7)
+    save(plt, fig, folder / "cache_latency.png")
 
 
 # -------------------------------------------------------------------------------------------------------------- tables
@@ -395,31 +517,49 @@ def main():
                            side(m["gpu_bytes_per_s"], alone["gpu"][m["gpu_op"]]),
                            f"{(m['cpu_bytes_per_s'] + m['gpu_bytes_per_s']) / 1e9:.1f}"] for m in mixes])
 
-    levels, curves = rows(folder, "cache_levels.csv"), rows(folder, "cache_curves.csv")
+    levels, steps, system = cache_results(folder, machine)
+    curves = rows(folder, "cache_curves.csv")
     if curves:
         out += ["## B3: how fast is each cache?", ""] + background(folder, "cache")
         out += ["In GB/s, all the threads together, each one with its own data (for the GPU, all of them with the same). "
-                "~: size not declared, estimated from where the bandwidth falls; for a CPU, it is the part of one thread.",
+                "~: size not declared, estimated from where the latency grows if it was measured (see below), or else from where "
+                "the bandwidth falls; for a CPU, the second one is the part of one thread.",
                 ""]
         out += table(["", "Level", "Size", "Threads", "Window", "Read", "Write"],
                      [[c["device"], c["level"], ("" if c["size"] == "declared" else "~") + size_text(c["bytes"]),
                        f"{c['threads']:.0f}" if c["threads"] else "", f"{c['window_bytes'] / 1024:.0f} KB",
                        f"{c['read_bytes_per_s'] / 1e9:.0f}", f"{c['write_bytes_per_s'] / 1e9:.0f}"] for c in levels])
         if plt:
-            caches_figure(plt, folder, curves, levels)
+            caches_figure(plt, folder, curves, levels + ([system] if system else []))
             out += ["![Bandwidth of the caches](cache_curves.png)", "",
                     "*Bandwidth of all the cores of a type, of one core, or of the GPU, on a small part of the memory: "
-                    "it falls when this part no longer fits in a cache. Dots: the measures of the table.*", ""]
+                    "it falls when this part no longer fits in a cache. Dots: the measures of the table" +
+                    (", and SLC: what may be a system cache.*" if system else ".*"), ""]
         if (folder / "cache_possible.csv").exists():
-            steps = rows(folder, "cache_possible.csv")
-            out += ["After these caches, one more step in the curve, which may be a system cache:" if steps else
+            out += ["The curves have one more step. No firmware declares a system cache (SLC), which the CPU and the GPU share in "
+                    "front of the DRAM: it can only be guessed from there, and other causes are possible." if steps else
                     "No other step after these caches, so no sign of a system cache. One that is less than about 4 times larger than "
                     "what is above it cannot be seen like this.", ""]
             if steps:
-                out += table(["", "Size, at least", "Read before and after", "Write before and after"],
+                out += table(["", "Size", "Read before and after", "Write before and after", "Probably"],
                              [[c["device"], "~" + size_text(c["bytes"])] +
                               [f"{c[f'{op}_bytes_per_s'] / 1e9:.0f}, {c[f'dram_{op}_bytes_per_s'] / 1e9:.0f} GB/s"
-                               for op in ("read", "write")] for c in steps])
+                               for op in ("read", "write")] + [c["verdict"]] for c in steps])
+
+    points, found = rows(folder, "cache_latency.csv"), rows(folder, "cache_latency_levels.csv")
+    if points:
+        out += ["## Where do the caches end?", "",
+                "Time of a random read that depends on the previous one. It jumps at the end of each cache, even where the bandwidth "
+                "does not change. This gives the size of the caches that nothing declares, always for a GPU. If all the cores "
+                "together have less each than one core alone, they share the cache.", ""]
+        out += table(["", "Level", "Size", "For each, all working", "Latency"],
+                     [[c["device"], c["level"], "~" + size_text(c["bytes"]) if c["bytes"] else "",
+                       "~" + size_text(c["bytes_each_when_all_work"]) if c["bytes"] and c["device"] != "gpu" else "",
+                       f"{c['ns']:.1f} ns"] for c in found])
+        if plt:
+            latency_figure(plt, folder, points, found)
+            out += ["![Latency of the caches](cache_latency.png)", "",
+                    "*Time of a random read, in a growing part of the memory. Dots: the end of each cache.*", ""]
 
     (folder / "report.md").write_text("\n".join(out))
     print(folder / "report.md")

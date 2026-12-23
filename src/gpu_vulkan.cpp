@@ -6,8 +6,10 @@
 
 #include <vulkan/vulkan.h>
 
+#include "chain.hpp"
 #include "clock.hpp"
 #include "gpu_common.hpp"
+#include "shaders/chase_spv.hpp"
 #include "shaders/compute_spv.hpp"
 #include "shaders/load_spv.hpp"
 #include "shaders/window_spv.hpp"
@@ -164,7 +166,7 @@ is_usable(const VkPhysicalDevice device)
 struct Push
 {
     uint32_t n;          // vec4 to go over
-    uint32_t iterations; // of compute.comp; for window.comp, vec4 that each thread touches
+    uint32_t iterations; // of compute.comp; for window.comp, vec4 that each thread touches; for chase.comp, reads
     uint32_t base;       // of load.comp: where the part starts, in vec4
 };
 }
@@ -215,6 +217,8 @@ struct Gpu::Impl
     uint32_t iterations = 1000;
     size_t window = 0;  // bytes, 0: none
     uint32_t steps = 0; // vec4 that each thread touches in the window
+    uint32_t reads = 0; // of the next passes, which follow the chain; 0: ordinary passes
+    size_t chain = 0;   // bytes that a chain covers, instead of the data of the other kernels
 
     Instance instance;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -228,6 +232,7 @@ struct Gpu::Impl
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkPipeline pipelines[4] = {};        // indexed by Gpu_op
     VkPipeline window_pipelines[2] = {}; // READ and WRITE in a window
+    VkPipeline chase_pipeline = VK_NULL_HANDLE;
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
     Slot slots[in_flight];
@@ -244,6 +249,7 @@ struct Gpu::Impl
             vkDestroyPipeline(device, p, nullptr);
         for (const auto p : window_pipelines)
             vkDestroyPipeline(device, p, nullptr);
+        vkDestroyPipeline(device, chase_pipeline, nullptr);
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
         vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -434,10 +440,11 @@ struct Gpu::Impl
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &barrier, 0, nullptr, 0, nullptr);
         const bool small = in_window(op);
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, (small ? window_pipelines : pipelines)[(size_t)op]);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          reads ? chase_pipeline : (small ? window_pipelines : pipelines)[(size_t)op]);
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
         const Push push{ (uint32_t)((small ? window : bytes) / vec4_size),
-                         small ? steps : iterations,
+                         reads ? reads : small ? steps : iterations,
                          (uint32_t)(slot % parts * (bytes / vec4_size)) };
         vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, query);
@@ -445,7 +452,7 @@ struct Gpu::Impl
         // the same block, and the first time would be read after it
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &barrier, 0, nullptr, 0, nullptr);
-        vkCmdDispatch(c, groups, 1, 1);
+        vkCmdDispatch(c, reads ? 1 : groups, 1, 1);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, query + 1);
         // the CPU may read the result once the fence is signalled
         barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -456,6 +463,11 @@ struct Gpu::Impl
 
     Run execute(const Gpu_op op, const size_t passes, const double seconds)
     {
+        if (chain && !reads) // the other kernels need their data back
+        {
+            chain = 0;
+            execute(Gpu_op::WRITE, parts, 0.);
+        }
         for (size_t s = 0; s < in_flight; s++)
             record(s, op);
         const uint64_t mask = info.timestamp_bits >= 64 ? ~0ull : (1ull << info.timestamp_bits) - 1;
@@ -558,6 +570,43 @@ size_t
 Gpu::window() const
 {
     return impl->window;
+}
+
+std::optional<double>
+Gpu::latency(const size_t window)
+{
+    const size_t links = window / link_size;
+    if (links < 2 || window > all_bytes()) throw std::invalid_argument("Gpu::latency: no chain of this size");
+    if (!impl->type.host_visible || !impl->type.host_coherent) return {};
+    if (!impl->chase_pipeline)
+        impl->chase_pipeline = impl->build_pipeline(shaders::chase_spv, sizeof(shaders::chase_spv), nullptr);
+    if (impl->chain != links * link_size)
+    {
+        void* mapped = nullptr;
+        check(vkMapMemory(impl->device, impl->memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
+        constexpr size_t words = link_size / sizeof(uint32_t);
+        const std::vector<uint32_t> next = random_cycle(links);
+        for (size_t i = 0; i < links; i++)
+            ((uint32_t*)mapped)[i * words] = (uint32_t)(next[i] * words);
+        vkUnmapMemory(impl->device, impl->memory);
+        impl->chain = links * link_size;
+    }
+    // Two passes, the first one only fills the caches. The small caches may be emptied between them: enough turns for that
+    // not to count. At most half a million reads, a fraction of a second: a driver stops a kernel that seems stuck.
+    impl->reads = (uint32_t)std::clamp<size_t>(16 * links, 1u << 14, 1u << 19);
+    Run r;
+    try
+    {
+        r = impl->execute(Gpu_op::COMPUTE, 2, 0.);
+    }
+    catch (...)
+    {
+        impl->reads = 0;
+        throw;
+    }
+    const double seconds = r.passes[0][1].seconds / impl->reads;
+    impl->reads = 0;
+    return seconds;
 }
 
 void

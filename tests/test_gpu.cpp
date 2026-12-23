@@ -62,6 +62,19 @@ main()
         gpu.set_window(0, 0);
         CHECK(gpu.run(Gpu_op::READ, 2).bytes == 2. * (double)gpu.bytes());
     }
+    {
+        Gpu_options small;
+        small.bytes = 16u << 20;
+        Gpu gpu(*chosen, small);
+        step("latency (chase.comp)");
+        const auto near = gpu.latency(16u << 10), far = gpu.latency(gpu.all_bytes());
+        CHECK(near.has_value() == (gpu.memory_type().host_visible && gpu.memory_type().host_coherent));
+        if (near && far) CHECK(*near > 1e-9 && *near < 1e-4 && *far > 1.2 * *near);
+        CHECK_THROWS(gpu.latency(64));
+        CHECK_THROWS(gpu.latency(gpu.all_bytes() + 4096));
+        if (near) CHECK(gpu.verify()); // the chain is gone, the data of the other kernels is back
+        CHECK(gpu.run(Gpu_op::READ, 2).bytes == 2. * (double)gpu.bytes());
+    }
     step("loads on the default memory");
     Gpu gpu(*chosen);
     for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })

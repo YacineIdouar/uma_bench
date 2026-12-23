@@ -4,12 +4,12 @@
 usage: snapshot.py results/<machine> [--out FILE]
 
 Writes NAME_architecture.svg and .png in the same folder, or FILE (.svg, .png or .pdf), and the caption of the figure in
-a .txt file next to it. NAME is short, such as M1u: see SHORT_NAMES. Another machine gets the name of its folder. Only 'uma-bench inventory' is required: what was not measured is left out. report.py
-gives all the measures.
+a .txt file next to it. NAME is short, such as M1u: see SHORT_NAMES. Another machine gets the name of its folder. Only
+'uma-bench inventory' is required: what was not measured is left out. report.py gives all the measures.
 
 (a) Each cache is under the cores that share it. The numbers on a link are what all the cores of this type, or the GPU,
-read (up) and write (down) in the level below. (b) All the cores and the GPU, alone then at the same time. All of them
-come from B3 ('uma-bench bandwidth' and 'uma-bench caches').
+read (up) and write (down) in the level below. SLC: a system cache, if the curves of 'uma-bench caches' show one. (b) All
+the cores and the GPU, alone then at the same time. All of them come from B3 ('uma-bench bandwidth' and 'uma-bench caches').
 """
 import argparse
 import json
@@ -18,7 +18,7 @@ import re
 import sys
 import xml.etree.ElementTree
 
-from report import CPU, GPU, GPU_LINE, INK, MUTED, RULE, grouped, pyplot, rows
+from report import CPU, GPU, GPU_LINE, INK, MUTED, RULE, cache_results, device_name, grouped, pyplot, rows, sharers
 
 CPU_FILL, CPU_CACHE, GPU_FILL, GPU_CACHE, MEMORY = "#cfe3f4", "#eef5fb", "#d6eab3", "#f1f8e5", "#e9e9e9"
 KIND_NAMES = {"LPE": "LP E"}
@@ -80,7 +80,7 @@ class Part:
         return level in self.levels and tuple(self.levels[level][f"{op}_bytes_per_s"] for op in ("read", "write"))
 
 
-def read_parts(info, alone, levels):
+def read_parts(info, alone, levels, shared):
     settings, kinds, parts = info["settings"], info["core_kinds"], []
 
     def cache_of(level, cpu):
@@ -92,10 +92,16 @@ def read_parts(info, alone, levels):
         for core in cores:
             groups.setdefault((cache_of("l3", core[0]), cache_of("l2", core[0])), []).append(core)
         order = sorted(groups, key=lambda k: [-1 if v is None else v for v in k])
+        together = shared.get(f"cpu {name}", {}).get("L2")
+        split = []  # one L2 each. If its size is not declared, those who share it are not known either: the latency tells
+        for k in order:
+            size = 0 if k[1] is None else info["l2"][k[1]]["bytes"]
+            step = min(together, len(groups[k])) if together and not size else len(groups[k])
+            split += [(size, groups[k][i:i + step]) for i in range(0, len(groups[k]), step)]
         prefix = "" if len(kinds) == 1 else KIND_NAMES.get(name, name) + "-"
         parts.append(Part(f"{len(cores)} {prefix}core" + "s" * (len(cores) > 1),
                           clock_text(settings, f"cpu_{name}", "khz", kind["max_mhz"]), CPU, CPU,
-                          [(0 if k[1] is None else info["l2"][k[1]]["bytes"], groups[k]) for k in order],
+                          split,
                           sorted({k[0] for k in groups if k[0] is not None}), alone.get(f"cpu {name}:0"),
                           levels.get(f"cpu {name}:0", ())))
     chip = next((g for g in info["gpus"] if g["integrated"]), None)
@@ -128,7 +134,7 @@ def place(parts):
     return cell, x - PART_GAP
 
 
-def draw_hierarchy(ax, parts, info, chip, l1, cell, right):
+def draw_hierarchy(ax, parts, info, chip, l1, cell, right, system):
     from matplotlib.patches import FancyArrowPatch, Rectangle
 
     renderer = ax.figure.canvas.get_renderer()
@@ -147,6 +153,8 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right):
              any(n in p.levels for p in parts)]
     if not l1 and not any("L1" in p.levels for p in parts):
         names.remove("L1")
+    if system:
+        names.append("SLC")
     tops, y = {}, 0.38 + CORE_H + LINK_H
     for n in names:
         tops[n] = y
@@ -162,12 +170,20 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right):
         (f"{total / 2**30:.0f} GB" if total else f"{info['memory_bytes'] / 2**30:.0f} GB usable") +
         (f", {peak / 1e9:.1f} GB/s peak" if peak else ""), size=7.5)
 
+    if system:  # in front of the DRAM: for everybody, even if a single device shows it
+        known = system["size"] == "published"
+        box(MARGIN, tops["SLC"], right - MARGIN, CACHE_H, MEMORY, MUTED,
+            size_text(system["whole"], not known) + ("" if known else f", seen by {seen_by(system, info)}"), known)
+
     for i, cache in enumerate(info["l3"]):  # it may span several parts
         columns = [x for p in parts if i in p.l3s for (_, cores), xs in zip(p.groups, p.cells)
                    for core, x in zip(cores, xs) if core[0] in cache["cpus"]]
         if columns:
+            seen = [p.levels["L3"] for p in parts if i in p.l3s and "L3" in p.levels]
+            found = [max(c["bytes"] for c in seen)] if seen and seen[0]["size"] == "latency" else \
+                [c["bytes"] * c["threads"] for c in seen]
             box(min(columns), tops["L3"], max(columns) + cell - min(columns), CACHE_H, CPU_CACHE, CPU,
-                size_text(cache["bytes"]), bool(cache["bytes"]))
+                size_text(cache["bytes"] or min(found, default=0), not cache["bytes"]), bool(cache["bytes"]))
 
     for p in parts:
         middle = p.x + p.width / 2
@@ -180,10 +196,13 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right):
             for core, x in zip(cores, xs):
                 box(x, 0.38, cell, CORE_H, CPU_FILL, p.line, " ".join(map(str, core)))
                 if "L1" in names:
-                    box(x, tops["L1"], cell, CACHE_H, CPU_CACHE, p.line, size_text(l1.get(core[0])), bool(l1.get(core[0])), 6)
-            box(xs[0], tops["L2"], cell * len(cores), CACHE_H, CPU_CACHE, p.line, size_text(l2), bool(l2))
+                    known = l1.get(core[0])
+                    box(x, tops["L1"], cell, CACHE_H, CPU_CACHE, p.line,
+                        size_text(known or p.levels.get("L1", {}).get("bytes"), not known), bool(known), 6)
+            box(xs[0], tops["L2"], cell * len(cores), CACHE_H, CPU_CACHE, p.line,
+                size_text(l2 or p.levels.get("L2", {}).get("bytes"), not l2), bool(l2))
         for n in names:
-            if p.groups and (n in ("L1", "L2") or (n == "L3" and p.l3s)):
+            if n == "SLC" or (p.groups and (n in ("L1", "L2") or (n == "L3" and p.l3s))):
                 bottoms.append((n, tops[n] + CACHE_H))
             elif not p.groups and n in p.levels:
                 box(p.x, tops[n], p.width, CACHE_H, GPU_CACHE, p.line, size_text(p.levels[n]["bytes"], True))
@@ -209,6 +228,11 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right):
             ax.add_patch(FancyArrowPatch((x, a), (x, b), arrowstyle="-|>,head_length=2.6,head_width=1.3", mutation_scale=1,
                                          shrinkA=0, shrinkB=0, lw=0.8, color=MUTED))
             text(x + 0.04, 0.23, s, 6, MUTED, ha="left")
+
+
+def seen_by(system, info):
+    name = device_name(system["device"], len(info["core_kinds"]) == 1)
+    return name if name[0].isdigit() else f"the {name}"
 
 
 def draw_sharing(ax, mixes, alone, peak):
@@ -248,7 +272,7 @@ def draw_sharing(ax, mixes, alone, peak):
               borderaxespad=0.1)
 
 
-def caption(info, parts, chip, mixes, measured):
+def caption(info, parts, chip, mixes, measured, system):
     text = [f"{plain(info['cpu_model']) or info['name']}. (a) Caches and memory, each one under the cores that share it. " +
             "The small numbers in the cores are those of Linux" +
             (" (two numbers: two threads of one core)." if any(len(c) > 1 for c in info["cores"]) else ".")]
@@ -258,7 +282,16 @@ def caption(info, parts, chip, mixes, measured):
     if measured:
         text.append("In a cache, each core works on its own data; the threads of the GPU share the same.")
         if any(level["size"] != "declared" for p in parts for level in p.levels.values()):
-            text.append("~: size estimated from where the bandwidth falls.")
+            by_latency = any(level["size"] == "latency" for p in parts for level in p.levels.values())
+            text.append(f"~: size estimated from where the {'latency grows' if by_latency else 'bandwidth falls'}.")
+    if system:
+        who = seen_by(system, info)
+        if system["size"] == "published":
+            text.append(f"SLC: the system cache, with its published size. The bandwidth of {who} falls near this size.")
+        else:
+            text.append("SLC: a possible system cache, which nothing declares. Its place and its size are guessed from the last fall "
+                        f"of the bandwidth of {who}." +
+                        (" It may also be a cache of the GPU itself." if system["device"] == "gpu" else ""))
     if any(not c["bytes"] for c in info["l2"] + info["l3"]):
         text.append("Dashed: the firmware declares neither the size of these caches nor, reliably, who shares them.")
     if mixes:
@@ -294,15 +327,16 @@ def main():
     alone = {}
     for b in rows(folder, "bandwidth_alone.csv"):
         alone.setdefault(b["device"], {})[b["op"]] = b["bytes_per_s"]
-    levels = grouped(rows(folder, "cache_levels.csv"), "device")
+    levels, _, system = cache_results(folder, info)
+    levels = grouped(levels + ([system] if system else []), "device")
     mixes = rows(folder, "bandwidth_together.csv")
     for found, command in ((alone, "bandwidth"), (levels, "caches")):
         if not found:
             print(f"not measured, left out: run 'uma-bench {command}'", file=sys.stderr)
-    parts, chip = read_parts(info, alone, levels)
+    parts, chip = read_parts(info, alone, levels, sharers(folder, info))
     cell, right = place(parts)
 
-    rows_drawn = 2 + bool(info["l3"] or any("L3" in p.levels for p in parts)) + any("L4" in p.levels for p in parts)
+    rows_drawn = 2 + bool(info["l3"] or any("L3" in p.levels for p in parts)) + any("L4" in p.levels for p in parts) + bool(system)
     high = 0.38 + CORE_H + rows_drawn * (CACHE_H + LINK_H) + LINK_H + CORE_H + 0.03
     low = 2.42 if mixes else 0
     title = 0.24
@@ -314,7 +348,7 @@ def main():
     ax.set_xlim(0, WIDTH)
     ax.set_ylim(high, 0)
     ax.axis("off")
-    draw_hierarchy(ax, parts, info, chip, l1_sizes(folder), cell, right)
+    draw_hierarchy(ax, parts, info, chip, l1_sizes(folder), cell, right, system)
     if mixes:
         lower = fig.add_axes([1.38 / WIDTH, 0.36 / whole, (right - 1.38) / WIDTH, (low - 0.36 - 0.36) / whole])
         draw_sharing(lower, mixes, alone, info["dram_peak_bytes_per_s"])
@@ -324,7 +358,7 @@ def main():
     for f in files:
         fig.savefig(f, dpi=300, bbox_inches="tight", pad_inches=0.04)
     note = files[0].with_suffix(".txt")
-    note.write_text(caption(info, parts, chip, mixes, bool(levels)) + "\n")
+    note.write_text(caption(info, parts, chip, mixes, bool(levels), system) + "\n")
     print(*files, note, sep="\n")
 
 

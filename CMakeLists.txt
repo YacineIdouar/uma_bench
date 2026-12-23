@@ -45,6 +45,7 @@ add_library(uma_bench
     src/benchmarks_settle.cpp
     src/benchmarks_bandwidth.cpp
     src/benchmarks_caches.cpp
+    src/benchmarks_latency.cpp
     src/counters.cpp
     src/cpu_load.cpp
     src/machine.cpp
@@ -88,7 +89,7 @@ if(UMA_BENCH_VULKAN)
     # Vulkan structures are written { sType }: the other fields are zero, which is what Vulkan wants
     set_source_files_properties(src/gpu_vulkan.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     set(embed ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake)
-    foreach(shader load window compute)
+    foreach(shader load window chase compute)
         set(comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.comp)
         set(spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.spv)
         set(header ${generated}/shaders/${shader}_spv.hpp)

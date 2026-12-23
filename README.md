@@ -132,10 +132,11 @@ CMake options: `BUILD_SHARED_LIBS`, `UMA_BENCH_VULKAN` (OFF: CPU only), `UMA_BEN
 - **Placements** are written `KIND:THREADS[:apart|together][:siblings]`. Kinds are `P`, `E`, `LPE` on Intel, and `all`; 0
   threads means as many as possible. One thread per core unless `siblings` is given.
 - **Bytes** are those that a kernel touches: a copy of *n* bytes touches 2*n*.
-- **Cache sizes** come from hwloc for the CPU. Vulkan gives none for the GPU, and some Arm boards declare none: they are
-  then found where the bandwidth falls, and written with a `~`.
-- **A system cache**, shared by the CPU and the GPU, is declared by no machine. `caches` looks for one and calls it *possible*: check
-  it on the curve. See [FUNCTIONS.md](FUNCTIONS.md), §2.6.
+- **Cache sizes** come from hwloc for the CPU. Vulkan gives none for the GPU, and some Arm boards declare none: `caches` then
+  finds them, and who shares them, with the latency of random reads. They are written with a `~`. `--latency` does the
+  same everywhere, to compare with the declared sizes.
+- **A system cache**, shared by the CPU and the GPU, is declared by no machine. `caches` looks for one and calls it *possible*. The
+  figures then show it as `SLC`: check it on the curve. See [FUNCTIONS.md](FUNCTIONS.md), §2.6.
 - **A normal CPU write** may or may not read the line first, depending on the core and on the load. Use the
   non-temporal kernels (`WRITE_NT`, `COPY_NT`) when the traffic must be known.
 - **Counters** exist for Intel laptop and desktop chips only for now. Elsewhere B1 is skipped; B0 and B2 run.

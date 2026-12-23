@@ -397,7 +397,7 @@ Cache_bandwidth::save(const std::string& dir) const
     Csv l(dir + "/cache_levels.csv",
           { "device", "level", "size", "bytes", "threads", "window_bytes", "read_bytes_per_s", "write_bytes_per_s" });
     for (const auto& x : levels)
-        l.row(x.device, x.name, x.declared ? "declared" : "found", x.bytes, x.threads, x.window, x.read, x.write);
+        l.row(x.device, x.name, x.declared ? "declared" : x.by_latency ? "latency" : "found", x.bytes, x.threads, x.window, x.read, x.write);
     Csv p(dir + "/cache_possible.csv",
           { "device",
             "bytes",

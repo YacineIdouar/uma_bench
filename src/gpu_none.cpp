@@ -59,6 +59,12 @@ Gpu::window() const
     return 0;
 }
 
+std::optional<double>
+Gpu::latency(size_t)
+{
+    return {};
+}
+
 void
 Gpu::set_compute_iterations(uint32_t)
 {

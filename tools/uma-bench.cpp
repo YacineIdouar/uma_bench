@@ -24,7 +24,8 @@ Commands
   counters    B1: compares the DRAM counters with loads whose traffic is known (1 min)
   settle      B2: how long before the clocks are steady (3 min)
   bandwidth   B3: read, write and copy bandwidth of the CPU and of the GPU, alone and together (1 min)
-  caches      B3: read and write bandwidth of each cache level of the CPU and of the GPU (2 min)
+  caches      B3: read and write bandwidth of each cache level of the CPU and of the GPU; the sizes that nothing declares
+              are found with the latency (2 min)
   all         the five of them
 
 Options
@@ -32,13 +33,14 @@ Options
   --gpu NAME    render node, e.g. renderD128 (default: the first integrated GPU)
   --no-gpu      CPU only
   --drift S     settle: seconds of full load, 0 for none (default: 30)
+  --latency     caches: measure the latency everywhere, also where the sizes are declared
   --quick       shorter and less precise, to see that everything works
 )";
 
 struct Options
 {
     std::string command, out, gpu;
-    bool use_gpu = true, quick = false;
+    bool use_gpu = true, quick = false, latency = false;
     double drift = 30.;
     bool drift_given = false;
 };
@@ -65,6 +67,8 @@ parse(const int argc, char** const argv)
             o.use_gpu = false;
         else if (name == "--quick")
             o.quick = true;
+        else if (name == "--latency")
+            o.latency = true;
         else if (name == "--drift")
         {
             const std::string v = value();
@@ -299,15 +303,31 @@ struct Session
         Cache_options o;
         if (options.quick) o.rounds = 1;
         const Settings before = conditions();
-        const Cache_bandwidth c = measure_cache_bandwidth(topology, open_gpu(), o, progress);
-        c.save(dir);
+        Cache_bandwidth c = measure_cache_bandwidth(topology, open_gpu(), o, progress);
+        c.save(dir); // already: a driver that fails in what follows must not lose it
         save_settings(dir, "cache_settings", before);
+        Latency_options lo;
+        lo.everywhere = options.latency;
+        lo.rounds = o.rounds;
+        const Cache_latency latency = measure_cache_latency(topology, open_gpu(), lo, progress);
+        latency.save(dir);
+        use_latency(c, latency, topology);
+        c.save(dir);
+        if (!latency.levels.empty())
+            std::printf("\nLatency of a random read\n  %-10s %-5s %10s %22s %8s\n", "device", "level", "size",
+                        "for each, all working", "ns");
+        for (const auto& l : latency.levels)
+            if (l.bytes)
+                std::printf("  %-10s %-5s ~%6zu KB %19zu KB %8.1f\n", l.device.c_str(), l.name.c_str(), l.bytes >> 10,
+                            l.share >> 10, l.ns);
+            else
+                std::printf("  %-10s %-5s %10s %22s %8.1f\n", l.device.c_str(), l.name.c_str(), "", "", l.ns);
         std::printf("\nCaches, GB/s that the program reads or writes, all the threads together\n  %-10s %-5s %10s %8s %9s %9s\n",
                     "device", "level", "size", "threads", "read", "write");
         for (const auto& l : c.levels)
             std::printf("  %-10s %-5s %1s%6zu KB %8s %9.0f %9.0f\n", l.device.c_str(), l.name.c_str(), l.declared ? "" : "~",
                         l.bytes >> 10, l.threads ? std::to_string(l.threads).c_str() : "-", l.read * 1e-9, l.write * 1e-9);
-        std::printf("  ~: not declared, estimated from where the bandwidth falls\n");
+        std::printf("  ~: not declared, estimated from the latency, or else from where the bandwidth falls\n");
         if (c.possible.empty())
             std::printf("\nNo sign of a system cache. One less than about 4 times larger than the last cache above "
                         "would be missed.\n");

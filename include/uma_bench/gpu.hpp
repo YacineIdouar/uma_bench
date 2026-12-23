@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,10 @@ class UMA_BENCH_EXPORT Gpu
     // it, one copy per cache. 'window' is rounded up to 1 KiB; 0: back to one pass over bytes(). COPY does not change.
     void set_window(size_t window, size_t laps);
     size_t window() const; // 0: none
+
+    // Seconds between two reads that depend on each other, at random places of the first 'window' bytes. One thread of
+    // the GPU does it, after going through the window once. No value if the CPU cannot write in that memory.
+    std::optional<double> latency(size_t window);
 
     void set_compute_iterations(uint32_t n); // length of a COMPUTE pass
     uint32_t compute_iterations() const;

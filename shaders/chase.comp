@@ -1,0 +1,27 @@
+#version 450
+
+// Latency of the caches: a single thread follows a chain that the CPU has written in the buffer. The place of each read is
+// the result of the previous one, so the reads cannot overlap: the time of one step is the latency.
+
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Data
+{
+    uint data[];
+};
+
+layout(push_constant) uniform Push
+{
+    uint n; // not used
+    uint steps;
+}
+pc;
+
+void
+main()
+{
+    uint i = 0;
+    for (uint k = 0; k < pc.steps; k++)
+        i = data[i];
+    data[1] = i; // beside the first link: the compiler has to keep the reads
+}

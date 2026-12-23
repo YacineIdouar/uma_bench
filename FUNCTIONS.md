@@ -161,6 +161,9 @@ noisy to tell: measure again on a quiet machine, do not guess.
 - **GPU:** all the threads share the same window, so each first-level cache has its own copy of it. Vulkan does not give the size
   of the caches: `find_cache_levels()` finds them in the curve. `bytes` is then only an
   estimate, and a cache hardly larger than the one above is missed. Some reads of the L2 are still served by the L1: its real bandwidth is a little lower.
+- **Sizes that nothing declares** (every GPU, and the CPU of some Arm boards) come from the latency: `measure_cache_latency()`,
+  then `use_latency()`. The bandwidth alone misses a cache as fast as the one above it: on the CIX P1, the L1 and the L2 both give
+  104 GB/s. See below.
 - **Look at the curve** (`cache_curves.png` in the report) before trusting a level that was found, especially on a new GPU.
 - **System cache** (or SLC): some chips have one more cache in front of the DRAM, shared by the CPU and the GPU, and nothing declares
   it. `find_possible_cache()` looks for a second step after the last known cache, on every device. The result is in `possible` and
@@ -168,8 +171,49 @@ noisy to tell: measure again on a quiet machine, do not guess.
   - **Trust it more** if the CPU and the GPU find about the same size. The size is often too small: a cache loses data before it
     is full. On the laptop, which has no system cache, nothing is found. If only the L2 of a P-core is given as known, the search
     finds the L3.
+  - **In the figures and in the report**, the step is called `SLC` if the bandwidth falls less than 2.5 times. After a larger fall, it
+    was the last cache of the device itself (the 2 MB of the GPU of the Ryzen AI 9 HX 370, 16 times faster than the DRAM). If the
+    devices do not agree on the size, the clearest fall is kept. On the five machines of `results/`, this gives an SLC to two:
+
+    | | Seen by | Size found | Read before / after | Write before / after | Is it one? |
+    |---|---|---|---|---|---|
+    | M1 Ultra | The E-cores | ~112 MB | 85 / 72 GB/s | 79 / 61 GB/s | Yes: 96 MB in the published specifications. The figures use this size (`SYSTEM_CACHES` in `scripts/report.py`) |
+    | CIX P1 | The GPU | ~6 MB | 89 / 53 GB/s | 86 / 39 GB/s | Not confirmed: it may be a cache of the GPU |
+
   - **It misses** a cache less than about 4 times larger than what is above it. All the cores together have large caches, so one
-    core is measured alone too. The 4 MB of a Jetson AGX Orin are too small to be seen like this: that needs the latency (B4).
+    core is measured alone too. The 4 MB of a Jetson AGX Orin are too small to be seen like this.
+
+#### Where do the caches end? `measure_cache_latency()`
+
+Each read gives the place of the next one, at random in a window. The processor can neither guess it nor do several reads at the
+same time, so the time of a read is the latency. It jumps when the window no longer fits in a cache.
+
+- **One core, then all of them.** If each core has less of a cache when they all work, they share it. This matters: the CIX P1
+  says that all its cores share one L2.
+- **The end of a cache** (`find_latency_levels()`) is where about half of the reads miss it. The windows are 1, 1.5, 2, 3, 4... KB, so
+  another size is rounded.
+- **When:** in `uma-bench caches`, only where a size is unknown: always on the GPU, and on a type of cores if one of its caches has no
+  declared size. If only the L3 has none, the declared L1 and L2 are kept. `--latency` does it everywhere, to compare. The bandwidths
+  are saved before, so a driver that fails here does not lose them.
+- **Check on the laptop**, as if nothing were declared (three rounds). L1 and L2 are right, the L3 depends on what else uses it:
+
+| | L1 | L2 | L3 | DRAM | Really |
+|---|---|---|---|---|---|
+| P-core | 48 KB, 1.1 ns | 2 MB, 3.7 ns, one per core | 24 MB, 18 ns | 127 ns | 48 KB, 2 MB, 24 MB |
+| E-core | 32 KB, 1.1 ns | 2 MB, 6.6 ns, for 4 cores | 16 MB, 23 ns | 129 ns | 32 KB, 2 MB for 4 cores, 24 MB |
+| Low-power E-core | 32 KB, 1.2 ns | 2 MB, 8.1 ns, for 2 cores | none | 156 ns | 32 KB, 2 MB for 2 cores |
+| GPU | 128 KB, 82 ns | 4 MB, 138 ns | | 318 ns | not declared |
+
+- **Other causes of a jump:** the translation of the addresses, when Linux gives no huge pages. If the bandwidth does not fall after
+  the last level, the report does not count this level as a cache.
+- **Do not read the latencies of a GPU as those of a program:** a single thread runs, and the clock may not be the highest.
+
+| Option (`Latency_options`) | Default | Meaning |
+|---|---|---|
+| `everywhere` | No | Also on the cores whose caches are declared |
+| `seconds` | 0.005 s | Length of each measure on the CPU, after one turn of the window |
+| `rounds` | 3 | How many times everything is measured. The median is kept |
+| `largest` | 128 MB | Largest window |
 
 | Option (`Cache_options`) | Default | Meaning |
 |---|---|---|
