@@ -217,6 +217,7 @@ Topology::load(const std::string* const xml_path)
         throw std::runtime_error(xml_path ? "hwloc cannot load '" + *xml_path + "'" : "hwloc_topology_load() failed");
 
     Topology t;
+    t.l1_ = caches(raw, HWLOC_OBJ_L1CACHE);
     t.l2_ = caches(raw, HWLOC_OBJ_L2CACHE);
     t.l3_ = caches(raw, HWLOC_OBJ_L3CACHE);
     t.kinds_ = core_kinds(raw);

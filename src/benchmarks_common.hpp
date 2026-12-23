@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include "uma_bench/run.hpp"
 #include "uma_bench/topology.hpp"
 
 namespace uma_bench
@@ -16,6 +17,23 @@ inline void
 sleep_s(const double seconds)
 {
     if (seconds > 0.) std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+}
+
+// Bytes per second during the 'seconds' that follow the first 'skipped' ones. Only what all the threads do at the same time
+// counts: not the end, when the fast ones have finished.
+inline double
+steady_rate(const Run& run, const double skipped, const double seconds)
+{
+    size_t passes = 0;
+    double overlap = 0.; // in passes
+    for (const auto& thread : run.passes)
+        for (const auto& p : thread)
+        {
+            const double from = std::max(p.start, skipped), to = std::min(p.start + p.seconds, skipped + seconds);
+            if (to > from) overlap += (to - from) / p.seconds;
+            passes++;
+        }
+    return run.bytes / (double)passes * overlap / seconds;
 }
 
 // The placements asked for, or by default all the cores of each type, one type at a time.

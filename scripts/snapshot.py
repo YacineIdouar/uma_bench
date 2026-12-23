@@ -3,120 +3,84 @@
 
 usage: snapshot.py results/<machine> [--out FILE]
 
-Writes architecture.svg and architecture.png in the same folder, or FILE (.svg, .png or .pdf). Only 'uma-bench inventory'
-is required: what was not measured is left out. The picture stays simple on purpose: report.py gives all the measures.
+Writes NAME_architecture.svg and .png in the same folder, or FILE (.svg, .png or .pdf), and the caption of the figure in
+a .txt file next to it. NAME is short, such as M1u: see SHORT_NAMES. Another machine gets the name of its folder. Only 'uma-bench inventory' is required: what was not measured is left out. report.py
+gives all the measures.
 
-The two arrows of a part of the chip are the bandwidths it reaches alone: up, it reads the memory; down, it writes. The bars
-in the DRAM are what all the cores and the GPU get at the same time. All of them come from B3.
+(a) Each cache is under the cores that share it. The numbers on a link are what all the cores of this type, or the GPU,
+read (up) and write (down) in the level below. (b) All the cores and the GPU, alone then at the same time. All of them
+come from B3 ('uma-bench bandwidth' and 'uma-bench caches').
 """
 import argparse
 import json
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree
 
-from report import CPU, GPU, INK, MUTED, SURFACE, pyplot, rows
+from report import CPU, GPU, GPU_LINE, INK, MUTED, RULE, grouped, pyplot, rows
 
-CPU_FILL, CPU_EDGE, GPU_FILL, GPU_EDGE = "#eaf3fe", "#9dc8f7", "#fdeadf", "#f6ab85"
-CORE, CACHE, CACHE_EDGE, TRACK = "#9dc8f7", "#f1f1f1", "#cfcfcf", "#e4e4e4"
-LONG_NAMES = {"LPE": "low-power E"}
-CELL, GAP, PAD = 0.4, 0.05, 0.16  # inches, like all the lengths here: side of a core, space between two, margin in a box
-ARROW = 0.5                       # thickness of an arrow that would carry the peak of the DRAM
-
-
-class Canvas:
-    """Boxes and texts placed in inches from the top left corner. A text that is too wide gets smaller."""
-
-    def __init__(self, plt):
-        self.plt, self.items = plt, []
-
-    def box(self, x, y, w, h, fill, edge="none", rounding=0.06):
-        self.items.append(("box", x, y, w, h, fill, edge, rounding))
-
-    def arrow(self, x, start, end, thickness, color):  # vertical, centred on x
-        self.items.append(("arrow", x, start, end, thickness, color))
-
-    def text(self, x, y, text, size=10, color=INK, bold=False, align="left", room=None):
-        self.items.append(("text", x, y, text, size, color, bold, align, room))
-
-    def save(self, files, w, h):
-        from matplotlib.patches import FancyBboxPatch, Polygon
-
-        fig = self.plt.figure(figsize=(w, h), dpi=170)  # texts do not have quite the same width at another resolution
-        ax = fig.add_axes([0, 0, 1, 1])
-        ax.set_xlim(0, w)
-        ax.set_ylim(h, 0)
-        ax.axis("off")
-        renderer = fig.canvas.get_renderer()
-        for order, (kind, x, y, *a) in enumerate(self.items):
-            if kind == "box":
-                bw, bh, fill, edge, r = a
-                r = min(r, bw / 2, bh / 2)
-                ax.add_patch(FancyBboxPatch((x + r, y + r), bw - 2 * r, bh - 2 * r, boxstyle=f"round,pad={r}", fc=fill,
-                                            ec=edge, lw=1, zorder=order))
-            elif kind == "arrow":
-                end, thickness, color = a
-                half, head = thickness / 2, thickness / 2 + 0.09
-                neck = end + (head if y > end else -head)
-                ax.add_patch(Polygon([(x - half, y), (x - half, neck), (x - head, neck), (x, end), (x + head, neck),
-                                      (x + half, neck), (x + half, y)], fc=color, lw=0, zorder=order))
-            else:
-                text, size, color, bold, align, room = a
-                t = ax.text(x, y, text, fontsize=size, color=color, ha=align, va="center", zorder=order,
-                            fontweight="bold" if bold else "normal")
-                while room and size > 6 and t.get_window_extent(renderer).width / fig.dpi > room:
-                    size -= 0.25
-                    t.set_fontsize(size)
-        for f in files:
-            fig.savefig(f)
-        self.plt.close(fig)
-
-
-def size_text(count):
-    for unit, name in ((2**30, "GB"), (2**20, "MB"), (2**10, "KB")):
-        if count >= unit:
-            return f"{count / unit:.0f} {name}"
-    return f"{count} B"
-
-
-def clock_text(low_mhz, high_mhz, fallback=0):
-    low, high = float(low_mhz or 0), float(high_mhz or fallback or 0)
-    if not high:
-        return ""
-    return ("fixed at " if low == high else "up to ") + f"{high / 1000:.1f} GHz"
+CPU_FILL, CPU_CACHE, GPU_FILL, GPU_CACHE, MEMORY = "#cfe3f4", "#eef5fb", "#d6eab3", "#f1f8e5", "#e9e9e9"
+KIND_NAMES = {"LPE": "LP E"}
+SHORT_NAMES = {"M1 Ultra": "M1u", "HX 370": "AI370", "165H": "165H", "AGX Orin": "AGX-Orin", "CIX P1": "CIX-P1"}  # for the files
+WIDTH = 7.0  # inches, like all the lengths here: the text width of a two-column paper
+MARGIN, PART_GAP, GROUP_GAP, GPU_WIDTH = 0.62, 0.16, 0.05, 1.05
+CORE_H, CACHE_H, LINK_H = 0.24, 0.19, 0.3
 
 
 def plain(name):
-    return re.sub(r"\((R|TM|tm)\)", "", name)
+    return re.sub(r"\((R|TM|tm)\)", "", name).strip()
 
 
-def gb(rate):
+def size_text(count, estimate=False):
+    if not count:
+        return "?"
+    for unit, name in ((2**20, "M"), (2**10, "K")):
+        if count >= unit:
+            return f"{'~' if estimate else ''}{count / unit:.0f}{name}"
+    return f"{count:.0f}"
+
+
+def rate_text(rate):
     return f"{rate / 1e9:.0f}"
 
 
+def clock_text(settings, prefix, unit, fallback=0):
+    low, high = (float(settings.get(f"{prefix}_{end}_{unit}") or 0) for end in ("min", "max"))
+    mhz = high / (1000 if unit == "khz" else 1) or fallback
+    return f"{mhz / 1000:.1f} GHz" + (", fixed" if high and low == high else "") if mhz else ""
+
+
+def l1_sizes(folder):
+    """Bytes of the L1 of each CPU: hwloc knows them, machine.json does not."""
+    sizes = {}
+    if (folder / "topology.xml").exists():
+        for cache in xml.etree.ElementTree.parse(folder / "topology.xml").iter("object"):
+            if cache.get("type") == "L1Cache":
+                mask = int("".join(word.removeprefix("0x").rjust(8, "0") for word in cache.get("cpuset").split(",")), 16)
+                sizes.update({cpu: int(cache.get("cache_size")) for cpu in range(mask.bit_length()) if mask >> cpu & 1})
+    return sizes
+
+
 class Part:
-    """A type of cores or the GPU: a box at the top of the picture, with its arrows from and to the memory."""
+    """A type of cores, or the GPU: a column of the figure."""
 
-    def __init__(self, title, name, clock, rates, color, groups=(), l3s=()):
-        self.title, self.name, self.clock, self.color = title, name, clock, color
-        self.groups = groups  # cores that share an L2: (size of the L2 or None, [[Linux CPUs of a core]...])
+    def __init__(self, title, clock, color, line, groups=(), l3s=(), dram=None, levels=()):
+        self.title, self.clock, self.color, self.line = title, clock, color, line
+        self.groups = groups  # cores that share an L2: [(bytes, [[Linux CPUs of a core]...])...]
         self.l3s = l3s        # indices of the L3 caches that these cores use
-        self.rates = rates    # bytes per second of each kernel, alone; empty: not measured
-        self.x = 0
-        self.width = max(3.1, sum(map(self.group_width, groups)) + 0.1 * (len(groups) - 1) + 2 * PAD)
+        self.dram = dram      # {"read": bytes per second, "write": ...}, alone; None: not measured
+        self.levels = {level["level"]: level for level in levels}  # lines of cache_levels.csv
+        self.x = self.width = 0
+        self.cells = []  # left edge of each core
 
-    @staticmethod
-    def shape(group):  # columns and rows of cores
-        n = len(group[1])
-        return (n, 1) if n <= 4 else ((n + 1) // 2, 2)
-
-    @classmethod
-    def group_width(cls, group):
-        columns = cls.shape(group)[0]
-        return max(columns * CELL + (columns - 1) * GAP + 0.12, 0.58)
+    def rate(self, level):
+        if level == "DRAM":
+            return self.dram and (self.dram["read"], self.dram["write"])
+        return level in self.levels and tuple(self.levels[level][f"{op}_bytes_per_s"] for op in ("read", "write"))
 
 
-def read_parts(info, alone):
+def read_parts(info, alone, levels):
     settings, kinds, parts = info["settings"], info["core_kinds"], []
 
     def cache_of(level, cpu):
@@ -126,168 +90,187 @@ def read_parts(info, alone):
         name, groups = kind["name"], {}
         cores = [core for core in info["cores"] if set(core) & set(kind["cpus"])]
         for core in cores:
-            l2 = cache_of("l2", core[0])
-            groups.setdefault((cache_of("l3", core[0]), l2, core[0] if l2 is None else 0), []).append(core)
+            groups.setdefault((cache_of("l3", core[0]), cache_of("l2", core[0])), []).append(core)
         order = sorted(groups, key=lambda k: [-1 if v is None else v for v in k])
-        title = "" if len(kinds) == 1 else LONG_NAMES.get(name, name) + "-"
-        parts.append(Part(f"{len(cores)} {title}core" + "s" * (len(cores) > 1), title + "cores" if title else "CPU",
-                          clock_text(settings.get(f"cpu_{name}_min_khz", 0) and float(settings[f"cpu_{name}_min_khz"]) / 1e3,
-                                     settings.get(f"cpu_{name}_max_khz", 0) and float(settings[f"cpu_{name}_max_khz"]) / 1e3,
-                                     kind["max_mhz"]),
-                          alone.get(f"cpu {name}:0", {}), CPU,
-                          [(None if k[1] is None else info["l2"][k[1]]["bytes"], groups[k]) for k in order],
-                          sorted({k[0] for k in groups if k[0] is not None})))
+        prefix = "" if len(kinds) == 1 else KIND_NAMES.get(name, name) + "-"
+        parts.append(Part(f"{len(cores)} {prefix}core" + "s" * (len(cores) > 1),
+                          clock_text(settings, f"cpu_{name}", "khz", kind["max_mhz"]), CPU, CPU,
+                          [(0 if k[1] is None else info["l2"][k[1]]["bytes"], groups[k]) for k in order],
+                          sorted({k[0] for k in groups if k[0] is not None}), alone.get(f"cpu {name}:0"),
+                          levels.get(f"cpu {name}:0", ())))
     chip = next((g for g in info["gpus"] if g["integrated"]), None)
     if chip:
-        parts.append(Part("GPU", "GPU", clock_text(settings.get("gpu_min_mhz"), settings.get("gpu_max_mhz")),
-                          alone.get("gpu", {}), GPU))
-        parts[-1].model = re.sub(r" \([^()]*\)$", "", plain(chip["name"]))  # without the name of the driver
+        parts.append(Part("GPU", clock_text(settings, "gpu", "mhz"), GPU, GPU_LINE, dram=alone.get("gpu"),
+                          levels=levels.get("gpu", ())))
     return parts, chip
 
 
-def draw(c, folder):
-    info = json.loads((folder / "machine.json").read_text())
-    if "cores" not in info:
-        sys.exit(f"{folder}/machine.json comes from an older version: run 'uma-bench inventory' again")
-    alone = {}
-    for b in rows(folder, "bandwidth_alone.csv"):
-        alone.setdefault(b["device"], {})[b["op"]] = b["bytes_per_s"]
-    if not alone:
-        print("no bandwidth_alone.csv: run 'uma-bench bandwidth' to see the bandwidths", file=sys.stderr)
-    parts, chip = read_parts(info, alone)
-    peak = info["dram_peak_bytes_per_s"]
-    cpu = "CPU" if len(info["core_kinds"]) == 1 else "All cores"
-    mixes = [m for m in rows(folder, "bandwidth_together.csv") if m["cpu_op"] != "copy"]  # copies are in the report
-    full = peak or max([rate for rates in alone.values() for rate in rates.values()] +
-                       [m["cpu_bytes_per_s"] + m["gpu_bytes_per_s"] for m in mixes] + [1.0])
+def place(parts):
+    """Gives its columns to each part, with cores as wide as possible."""
+    cpus = [p for p in parts if p.groups]
+    room = WIDTH - 0.02 - MARGIN - PART_GAP * (len(parts) - 1) - GPU_WIDTH * (len(parts) - len(cpus))
+    least = min(0.95, room / max(1, len(cpus)))
 
-    left = x = 0.35
+    def widths(cell):
+        return [max(least, cell * sum(len(g[1]) for g in p.groups) + GROUP_GAP * (len(p.groups) - 1)) for p in cpus]
+
+    cell = 0.42
+    while sum(widths(cell)) > room + 1e-6:
+        cell -= 0.002
+    x = MARGIN
     for p in parts:
-        p.x = x
-        x += p.width + 0.2
-    right = max(x - 0.2, left + 7.5)
-    room = right - left
+        p.x, p.width = x, widths(cell)[cpus.index(p)] if p in cpus else GPU_WIDTH
+        x += p.width + PART_GAP
+        at = p.x + (p.width - cell * sum(len(g[1]) for g in p.groups) - GROUP_GAP * (len(p.groups) - 1)) / 2
+        for _, cores in p.groups:
+            p.cells.append([at + i * cell for i in range(len(cores))])
+            at += cell * len(cores) + GROUP_GAP
+    return cell, x - PART_GAP
 
-    # title, and what there is to remember
-    c.text(left, 0.42, plain(info["cpu_model"]) or info["name"], 19, bold=True, room=room)
-    message = "Who shares what on the way to the memory"
+
+def draw_hierarchy(ax, parts, info, chip, l1, cell, right):
+    from matplotlib.patches import FancyArrowPatch, Rectangle
+
+    renderer = ax.figure.canvas.get_renderer()
+
+    def text(x, y, s, size=7.5, color=INK, room=None, **more):
+        t = ax.text(x, y, s, fontsize=size, color=color, va="center", **{"ha": "center", **more})
+        while room and size > 4.5 and t.get_window_extent(renderer).width / ax.figure.dpi > room:
+            size -= 0.25
+            t.set_fontsize(size)
+
+    def box(x, y, w, h, fill, edge, label, known=True, size=6.5):
+        ax.add_patch(Rectangle((x, y), w, h, fc=fill if known else "none", ec=edge, lw=0.7, ls="-" if known else (0, (3, 2))))
+        text(x + w / 2, y + h / 2, label, size, room=w - 0.04)
+
+    names = [n for n in ("L1", "L2", "L3", "L4") if n in ("L1", "L2") or (n == "L3" and info["l3"]) or
+             any(n in p.levels for p in parts)]
+    if not l1 and not any("L1" in p.levels for p in parts):
+        names.remove("L1")
+    tops, y = {}, 0.38 + CORE_H + LINK_H
+    for n in names:
+        tops[n] = y
+        y += CACHE_H + LINK_H
+    tops["DRAM"] = y
+
+    text(0, 0.38 + CORE_H / 2, "Cores", ha="left")
+    for n in names:
+        text(0, tops[n] + CACHE_H / 2, n + ("d" if n == "L1" else ""), ha="left")
+    text(0, tops["DRAM"] + CORE_H / 2, "DRAM", ha="left")
+    total, peak = sum(d["bytes"] for d in info["memory_modules"]), info["dram_peak_bytes_per_s"]
+    box(MARGIN, tops["DRAM"], right - MARGIN, CORE_H, MEMORY, MUTED,
+        (f"{total / 2**30:.0f} GB" if total else f"{info['memory_bytes'] / 2**30:.0f} GB usable") +
+        (f", {peak / 1e9:.1f} GB/s peak" if peak else ""), size=7.5)
+
+    for i, cache in enumerate(info["l3"]):  # it may span several parts
+        columns = [x for p in parts if i in p.l3s for (_, cores), xs in zip(p.groups, p.cells)
+                   for core, x in zip(cores, xs) if core[0] in cache["cpus"]]
+        if columns:
+            box(min(columns), tops["L3"], max(columns) + cell - min(columns), CACHE_H, CPU_CACHE, CPU,
+                size_text(cache["bytes"]), bool(cache["bytes"]))
+
+    for p in parts:
+        middle = p.x + p.width / 2
+        text(middle, 0.08, p.title, 8.5, fontweight="bold", room=p.width + PART_GAP - 0.04)
+        text(middle, 0.23, p.clock, 6.5, MUTED)
+        bottoms = [("Cores", 0.38 + CORE_H)]  # of what this part has at each level
+        if not p.groups:
+            box(p.x, 0.38, p.width, CORE_H, GPU_FILL, p.line, re.sub(r" \([^()]*\)$", "", plain(chip["name"])))
+        for (l2, cores), xs in zip(p.groups, p.cells):
+            for core, x in zip(cores, xs):
+                box(x, 0.38, cell, CORE_H, CPU_FILL, p.line, " ".join(map(str, core)))
+                if "L1" in names:
+                    box(x, tops["L1"], cell, CACHE_H, CPU_CACHE, p.line, size_text(l1.get(core[0])), bool(l1.get(core[0])), 6)
+            box(xs[0], tops["L2"], cell * len(cores), CACHE_H, CPU_CACHE, p.line, size_text(l2), bool(l2))
+        for n in names:
+            if p.groups and (n in ("L1", "L2") or (n == "L3" and p.l3s)):
+                bottoms.append((n, tops[n] + CACHE_H))
+            elif not p.groups and n in p.levels:
+                box(p.x, tops[n], p.width, CACHE_H, GPU_CACHE, p.line, size_text(p.levels[n]["bytes"], True))
+                bottoms.append((n, tops[n] + CACHE_H))
+        for (_, start), (n, _) in zip(bottoms, bottoms[1:] + [("DRAM", 0)]):
+            end, rate = tops[n], p.rate(n)
+            if not rate:
+                ends = [x + cell / 2 for xs in p.cells for x in xs] if n in ("L1", "L2") else \
+                    [(xs[0] + xs[-1] + cell) / 2 for xs in p.cells] if n == "L3" or not p.l3s else [middle]
+                for x in ends if p.groups else [middle]:  # one line per cache: nothing was measured for them all
+                    ax.plot([x, x], [start, end], color=RULE, lw=0.5)
+                continue
+            for x, (a, b) in ((middle - 0.035, (end, start)), (middle + 0.035, (start, end))):
+                ax.add_patch(FancyArrowPatch((x, a), (x, b), arrowstyle="-|>,head_length=2.6,head_width=1.3",
+                                             mutation_scale=1, shrinkA=1.5, shrinkB=1.5, lw=0.8, color=p.line))
+            few = "" if n == "DRAM" or not p.groups or p.levels[n]["threads"] >= sum(len(g[1]) for g in p.groups) else \
+                f" ({p.levels[n]['threads']:.0f} cores)"
+            text(middle - 0.09, end - LINK_H / 2, rate_text(rate[0]), 8, ha="right")
+            text(middle + 0.09, end - LINK_H / 2, rate_text(rate[1]) + few, 8, ha="left")
+    if any(p.rate(n) for p in parts for n in [*names, "DRAM"]):
+        text(0, 0.08, "GB/s", 6.5, MUTED, ha="left")
+        for x, a, b, s in ((0.03, 0.29, 0.17, "read"), (0.29, 0.17, 0.29, "write")):
+            ax.add_patch(FancyArrowPatch((x, a), (x, b), arrowstyle="-|>,head_length=2.6,head_width=1.3", mutation_scale=1,
+                                         shrinkA=0, shrinkB=0, lw=0.8, color=MUTED))
+            text(x + 0.04, 0.23, s, 6, MUTED, ha="left")
+
+
+def draw_sharing(ax, mixes, alone, peak):
+    from matplotlib.patches import Patch
+
+    both = {(m["cpu_op"], m["gpu_op"]): (m["cpu_bytes_per_s"], m["gpu_bytes_per_s"]) for m in mixes}
+    lines, y = [], 0.0  # position, label, CPU, GPU
+    for op, does in (("read", "reads"), ("write", "writes"), ("copy", "copies")):
+        lines += [(y, f"CPU {does} alone", alone[mixes[0]["device"]][op], 0), (y + 1, f"GPU {does} alone", 0, alone["gpu"][op]),
+                  (y + 2, f"both {op}", *both[op, op])]
+        y += 3.6
+    lines += [(y, "CPU reads, GPU writes", *both["read", "write"]), (y + 1, "CPU writes, GPU reads", *both["write", "read"])]
+    top = max([peak or 0] + [c + g for _, _, c, g in lines]) / 1e9
+    for y, _, cpu, gpu in lines:
+        for start, rate, color, ink in ((0, cpu, CPU, "white"), (cpu, gpu, GPU, INK)):
+            if rate:
+                ax.barh(y, rate / 1e9, 0.78, start / 1e9, color=color, ec="white", lw=0.6)
+                if rate / 1e9 > 0.035 * top:
+                    ax.text((start + rate / 2) / 1e9, y, rate_text(rate), color=ink, fontsize=7, ha="center",
+                            va="center")
+        if cpu and gpu:
+            ax.text((cpu + gpu) / 1e9 + 0.008 * top, y, rate_text(cpu + gpu), fontsize=7, va="center",
+                    bbox={"fc": "white", "ec": "none", "pad": 0.4})
+    if peak:
+        ax.axvline(peak / 1e9, color=INK, lw=0.7, ls=(0, (4, 2)))
+        ax.annotate("peak", (peak / 1e9, 1), xycoords=("data", "axes fraction"), xytext=(0, 2), textcoords="offset points",
+                    ha="center", fontsize=6.5, color=MUTED)
+    ax.set_yticks([line[0] for line in lines], [line[1] for line in lines], fontsize=7.5)
+    ax.set_ylim(lines[-1][0] + 0.6, -0.6)
+    ax.set_xlim(0, top * 1.06)
+    ax.set_xlabel("GB/s")
+    ax.grid(False, axis="y")
+    ax.grid(True, axis="x")
+    ax.tick_params(axis="y", length=0)
+    ax.legend([Patch(fc=CPU), Patch(fc=GPU)], ["all the cores", "GPU"], loc="lower left", bbox_to_anchor=(0, 1), ncols=2,
+              frameon=False, fontsize=7.5, handlelength=0.8, handleheight=0.8, handletextpad=0.4, columnspacing=1.2,
+              borderaxespad=0.1)
+
+
+def caption(info, parts, chip, mixes, measured):
+    text = [f"{plain(info['cpu_model']) or info['name']}. (a) Caches and memory, each one under the cores that share it. " +
+            "The small numbers in the cores are those of Linux" +
+            (" (two numbers: two threads of one core)." if any(len(c) > 1 for c in info["cores"]) else ".")]
+    if any(p.dram for p in parts):
+        text.append("On the links: GB/s that all the cores of this type, or the GPU, read (up) and write (down) in the level "
+                    "below when they work alone.")
+    if measured:
+        text.append("In a cache, each core works on its own data; the threads of the GPU share the same.")
+        if any(level["size"] != "declared" for p in parts for level in p.levels.values()):
+            text.append("~: size estimated from where the bandwidth falls.")
+    if any(not c["bytes"] for c in info["l2"] + info["l3"]):
+        text.append("Dashed: the firmware declares neither the size of these caches nor, reliably, who shares them.")
     if mixes:
-        both = mixes[0]
-        message = (f"Reading memory, the {len(info['cores'])} cores alone reach {gb(alone[both['device']]['read'])} GB/s and "
-                   f"the GPU {gb(alone['gpu']['read'])}. Together, they share "
-                   f"{gb(both['cpu_bytes_per_s'] + both['gpu_bytes_per_s'])}.")
-    c.text(left, 0.84, message, 12, room=room)
-
-    # the cores and the GPU
-    top = 1.2
-    l2_y = top + 0.88
-    lines = max([p.shape(g)[1] for p in parts for g in p.groups] or [1])
-    cells_h = lines * CELL + (lines - 1) * GAP
-    bottom = l2_y + 0.06 + cells_h + 0.36 + PAD
-    l3_y, l3_h = bottom + 0.12, 0.42 if info["l3"] else 0
-    pipe_end = l3_y + l3_h + 1.0
-    for p in parts:
-        is_gpu = p.color == GPU
-        c.box(p.x, top, p.width, bottom - top, GPU_FILL if is_gpu else CPU_FILL, GPU_EDGE if is_gpu else CPU_EDGE, 0.1)
-        inner = p.width - 2 * PAD
-        c.text(p.x + PAD, top + 0.28, p.title, 14, bold=True, room=inner)
-        c.text(p.x + PAD, top + 0.58, p.clock, 10, MUTED, room=inner)
-        if is_gpu:
-            c.text(p.x + PAD, l2_y + 0.06 + CELL / 2, p.model, 10, room=inner)
-        gx = p.x + (p.width - sum(map(p.group_width, p.groups)) - 0.1 * (len(p.groups) - 1)) / 2
-        for group in p.groups:
-            l2, cores = group
-            w, (columns, _) = p.group_width(group), p.shape(group)
-            c.box(gx, l2_y, w, cells_h + 0.42, SURFACE, CACHE_EDGE)
-            start = gx + (w - columns * CELL - (columns - 1) * GAP) / 2
-            for i, core in enumerate(cores):
-                cx, cy = start + i % columns * (CELL + GAP), l2_y + 0.06 + i // columns * (CELL + GAP)
-                c.box(cx, cy, CELL, CELL, CORE)
-                c.text(cx + CELL / 2, cy + CELL / 2, " ".join(map(str, core)), 9, align="center", room=CELL - 0.04)
-            c.text(gx + w / 2, l2_y + cells_h + 0.24, "L2 ?" if l2 is None else f"L2 {size_text(l2)}", 9, align="center",
-                   room=w - 0.06)
-            gx += w + 0.1
-
-    # the L3 caches, under the cores that use them
-    for i, cache in enumerate(info["l3"]):
-        users = [p for p in parts if i in p.l3s]
-        if not users:
-            continue
-        first, last = users[0], users[-1]
-        step = first.width / len(first.l3s)
-        x0 = first.x + first.l3s.index(i) * step
-        x1 = last.x + last.width if last is not first else x0 + step - (0.08 if i != first.l3s[-1] else 0)
-        c.box(x0, l3_y, x1 - x0, l3_h, CACHE, CACHE_EDGE)
-        shared = ", shared by the " + " and the ".join(p.name for p in users) if len(users) > 1 else ""
-        c.text((x0 + x1) / 2, l3_y + l3_h / 2, f"L3 {size_text(cache['bytes'])}{shared}", 11, align="center",
-               room=x1 - x0 - 0.1)
-
-    # the arrows
-    for p in parts:
-        begin = l3_y + l3_h if p.l3s else bottom
-        color = p.color if p.rates else MUTED
-        if len(p.l3s) > 1:  # the traffic of all these caches goes through the same arrows
-            c.box(p.x, begin + 0.06, p.width, 0.05, color, rounding=0)
-            begin += 0.11
-        if not p.rates:
-            c.box(p.x + p.width / 2, begin, 0.04, pipe_end - begin, color, rounding=0)
-        for i, op in enumerate(("read", "write") if p.rates else ()):
-            thick = max(0.03, ARROW * p.rates[op] / full)
-            ax = p.x + p.width / 2 - 1.1 + 1.5 * i
-            start, end = (pipe_end, begin + 0.03) if op == "read" else (begin, pipe_end - 0.03)
-            c.arrow(ax, start, end, thick, color)
-            middle = (l3_y + l3_h + pipe_end) / 2
-            c.text(ax + thick / 2 + 0.14, middle - 0.1, gb(p.rates[op]), 15, bold=True)
-            c.text(ax + thick / 2 + 0.14, middle + 0.15, f"GB/s {op}", 9.5, MUTED)
-
-    # the memory
-    line = 0.36
-    dram_h = 1.0 + line * len(mixes) if mixes else 0.6
-    c.box(left, pipe_end, room, dram_h, CACHE, CACHE_EDGE, 0.1)
-    total = sum(d["bytes"] for d in info["memory_modules"])  # not declared on Arm boards: then what Linux can use
-    c.text(left + PAD, pipe_end + 0.3, f"DRAM {size_text(total)}" if total else f"DRAM, {size_text(info['memory_bytes'])} usable",
-           14, bold=True)
-    c.text(right - PAD, pipe_end + 0.3, f"{peak / 1e9:.1f} GB/s at most" if peak else "peak not declared", 11, align="right")
-    if mixes:
-        bx, y = left + PAD + 2.35, pipe_end + 0.68
-        track = right - PAD - 0.5 - bx
-        c.text(left + PAD, y, "At the same time, GB/s", 10, MUTED)
-        for name, color, x in ((cpu, CPU, bx), ("GPU", GPU, bx + 1.1)):
-            c.box(x, y - 0.06, 0.12, 0.12, color, rounding=0)
-            c.text(x + 0.18, y, name, 10)
-        c.text(right - PAD, y, "sum", 10, MUTED, align="right")
-        for m in mixes:
-            y += line
-            rates = m["cpu_bytes_per_s"], m["gpu_bytes_per_s"]
-            c.text(left + PAD, y, f"CPU {m['cpu_op']}s, GPU {m['gpu_op']}s", 11)
-            if peak:
-                c.box(bx, y - 0.13, track, 0.26, TRACK, rounding=0)
-            x = bx
-            for rate, color in zip(rates, (CPU, GPU)):
-                w = track * rate / full
-                c.box(x, y - 0.13, w - 0.03, 0.26, color, rounding=0)
-                c.text(x + w / 2 - 0.015, y, gb(rate), 11, SURFACE, bold=True, align="center")
-                x += w
-            c.text(right - PAD, y, gb(sum(rates)), 11, align="right")
-
-    # small print
-    notes = ["Small squares: cores, with their Linux CPU numbers" +
-             (" (two numbers: two threads of one core)." if any(len(core) > 1 for core in info["cores"]) else ".")]
-    if alone:
-        notes.append("Arrows: each part of the chip alone." +
-                     (" Bars: all the cores and the GPU together." if mixes else ""))
-        notes.append("This is what the program reads and writes. The DRAM can move more, as a CPU may read a line before "
-                     "writing it.")
+        text.append("(b) All the cores and the GPU, alone then at the same time. A copy counts the bytes read and the bytes written.")
+    if any(p.dram for p in parts):
+        text.append("Bandwidths are those of the program: the DRAM may move more, as a CPU may read a line before writing it.")
+    if chip and info["l3"]:
+        text.append("Whether the GPU uses the L3 was not measured.")
     others = [plain(g["name"]) for g in info["gpus"] if g is not chip]
     if others:
-        notes.append("Not drawn, not tested: " + ", ".join(others) + ".")
-    if chip and info["l3"]:
-        notes.append("Whether the GPU uses the L3 was not measured.")
-    y = pipe_end + dram_h + 0.28
-    for note in notes:
-        c.text(left, y, note, 9, MUTED, room=room)
-        y += 0.2
-    return right + left, y + 0.05
+        text.append("Not shown: " + ", ".join(others) + ".")
+    return " ".join(text)
 
 
 def main():
@@ -296,18 +279,53 @@ def main():
     parser.add_argument("folder", type=pathlib.Path, help="a results folder of uma-bench")
     parser.add_argument("--out", type=pathlib.Path, help="a single .svg, .png or .pdf file")
     args = parser.parse_args()
-    if not (args.folder / "machine.json").exists():
-        sys.exit(f"{args.folder}/machine.json is missing: run 'uma-bench inventory' first")
+    folder = args.folder
+    if not (folder / "machine.json").exists():
+        sys.exit(f"{folder}/machine.json is missing: run 'uma-bench inventory' first")
     if args.out and args.out.suffix not in (".svg", ".png", ".pdf"):
         sys.exit(f"{args.out}: the name must end with .svg, .png or .pdf")
+    info = json.loads((folder / "machine.json").read_text())
+    if "cores" not in info:
+        sys.exit(f"{folder}/machine.json comes from an older version: run 'uma-bench inventory' again")
     plt = pyplot()
     if not plt:
         sys.exit("snapshot.py needs matplotlib")
-    canvas = Canvas(plt)
-    width, height = draw(canvas, args.folder)
-    files = [args.out] if args.out else [args.folder / f"architecture.{end}" for end in ("svg", "png")]
-    canvas.save(files, width, height)
-    print(*files, sep="\n")
+
+    alone = {}
+    for b in rows(folder, "bandwidth_alone.csv"):
+        alone.setdefault(b["device"], {})[b["op"]] = b["bytes_per_s"]
+    levels = grouped(rows(folder, "cache_levels.csv"), "device")
+    mixes = rows(folder, "bandwidth_together.csv")
+    for found, command in ((alone, "bandwidth"), (levels, "caches")):
+        if not found:
+            print(f"not measured, left out: run 'uma-bench {command}'", file=sys.stderr)
+    parts, chip = read_parts(info, alone, levels)
+    cell, right = place(parts)
+
+    rows_drawn = 2 + bool(info["l3"] or any("L3" in p.levels for p in parts)) + any("L4" in p.levels for p in parts)
+    high = 0.38 + CORE_H + rows_drawn * (CACHE_H + LINK_H) + LINK_H + CORE_H + 0.03
+    low = 2.42 if mixes else 0
+    title = 0.24
+    fig = plt.figure(figsize=(WIDTH, title + high + low))
+    whole = title + high + low
+    fig.text(0, 1 - 0.09 / whole, ("(a)  " if mixes else "") + (plain(info["cpu_model"]) or info["name"]), fontsize=9,
+             va="center")
+    ax = fig.add_axes([0, low / whole, 1, high / whole])
+    ax.set_xlim(0, WIDTH)
+    ax.set_ylim(high, 0)
+    ax.axis("off")
+    draw_hierarchy(ax, parts, info, chip, l1_sizes(folder), cell, right)
+    if mixes:
+        lower = fig.add_axes([1.38 / WIDTH, 0.36 / whole, (right - 1.38) / WIDTH, (low - 0.36 - 0.36) / whole])
+        draw_sharing(lower, mixes, alone, info["dram_peak_bytes_per_s"])
+        fig.text(0, (low - 0.25) / whole, "(b)", fontsize=9, va="center")
+    short = next((s for part, s in SHORT_NAMES.items() if part in info["cpu_model"]), folder.resolve().name)
+    files = [args.out] if args.out else [folder / f"{short}_architecture.{end}" for end in ("svg", "png")]
+    for f in files:
+        fig.savefig(f, dpi=300, bbox_inches="tight", pad_inches=0.04)
+    note = files[0].with_suffix(".txt")
+    note.write_text(caption(info, parts, chip, mixes, bool(levels)) + "\n")
+    print(*files, note, sep="\n")
 
 
 if __name__ == "__main__":

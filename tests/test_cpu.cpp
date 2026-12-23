@@ -105,6 +105,15 @@ main()
         CHECK_THROWS(load.run(Cpu_op::READ, 0));
         CHECK_THROWS(load.run_for(Cpu_op::READ, 0.));
         CHECK_THROWS(load.run_for(Cpu_op::READ, std::nan("")));
+
+        load.set_window(5000, 100); // rounded up to 8 KiB
+        CHECK(load.window() == 8192);
+        CHECK(load.run(Cpu_op::READ, 3).bytes == 3. * 100. * 8192. * (double)cpus.size());
+        CHECK(load.run(Cpu_op::COMPUTE, 1).bytes == 0.);
+        CHECK_THROWS(load.set_window(2u << 20, 1)); // more than the memory of a thread
+        CHECK_THROWS(load.set_window(4096, 0));
+        load.set_window(0, 0);
+        CHECK(!load.window() && load.run(Cpu_op::READ, 1).bytes == (double)(load.bytes_per_thread() * cpus.size()));
     }
     sched_getaffinity(0, sizeof(after), &after);
     CHECK(CPU_EQUAL(&before, &after)); // the caller's own thread was not moved
@@ -131,6 +140,19 @@ main()
         CHECK(x.device == "cpu " + quick.placements[0] && x.bytes_per_second > 1e7 && x.bytes_per_second < 1e12);
     quick.rounds = 0;
     CHECK_THROWS(measure_bandwidth(topology, nullptr, quick));
+
+    Cache_options short_caches;
+    short_caches.placements = quick.placements;
+    short_caches.seconds = 0.01;
+    short_caches.rounds = 1;
+    const auto c = measure_cache_bandwidth(topology, nullptr, short_caches);
+    CHECK(c.points.size() > 10);
+    for (const auto& x : c.points)
+        CHECK(x.device == "cpu " + quick.placements[0] && x.read > 1e8 && x.write > 1e8);
+    for (size_t i = 1; i < c.levels.size(); i++) // a window measures its own level: larger than what is above it
+        CHECK(c.levels[i].window > c.levels[i - 1].window && c.levels[i].threads == 1);
+    short_caches.rounds = 0;
+    CHECK_THROWS(measure_cache_bandwidth(topology, nullptr, short_caches));
 
     const Gpu_sensors none(""), odd("../../x");
     CHECK(!none.mhz() && !none.throttling() && !odd.mhz());

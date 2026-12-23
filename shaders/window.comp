@@ -1,0 +1,65 @@
+#version 450
+
+// Memory load for the caches: every thread goes around the same small window of the buffer, again and again. A window that
+// fits in a cache is then read from that cache, by all the cores of the GPU at once.
+//
+// A group reads 1 KB at a time, in order. The groups start all over the window: if they followed each other closely, a
+// line would still be in the first cache when the next group asks for it, even in a window much larger than this cache.
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint OP = 0; // Gpu_op: 0 read, 1 write
+
+layout(std430, set = 0, binding = 0) buffer Data
+{
+    vec4 data[];
+};
+
+layout(push_constant) uniform Push
+{
+    uint n;     // vec4 in the window, a multiple of 64
+    uint steps; // vec4 that each thread touches, a multiple of 4
+}
+pc;
+
+uint
+next(const uint i)
+{
+    return i + 64 < pc.n ? i + 64 : i + 64 - pc.n;
+}
+
+void
+main()
+{
+    // multiples of the golden ratio, as fractions of 2^32: well spread, whatever the number of groups
+    uint start, low;
+    umulExtended(gl_WorkGroupID.x * 2654435769u, pc.n / 64, start, low);
+    uint i = start * 64 + gl_LocalInvocationID.x;
+    if (OP == 0)
+    {
+        vec4 a = vec4(0.), b = a, c = a, d = a;
+        for (uint k = 0; k < pc.steps; k += 4)
+        {
+            a += data[i];
+            i = next(i);
+            b += data[i];
+            i = next(i);
+            c += data[i];
+            i = next(i);
+            d += data[i];
+            i = next(i);
+        }
+        a += b + c + d;
+        // never true (the data is positive), but the compiler cannot know: it has to keep the reads
+        if (a.x + a.y + a.z + a.w < 0.) data[i] = a;
+    }
+    else
+    {
+        // the same values as in load.comp. Several threads write the same place, but always the same value
+        for (uint k = 0; k < pc.steps; k++)
+        {
+            data[i] = vec4(i, i ^ 0x5a5a5u, i * 3u, i + 7u) * 1.0001 + 1.;
+            i = next(i);
+        }
+    }
+}

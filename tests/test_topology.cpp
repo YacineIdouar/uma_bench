@@ -105,6 +105,7 @@ main()
     // Core Ultra 7 165H: 6 P-cores with two threads, 2 x 4 E-cores, 2 low-power E-cores outside the L3
     const Topology t = Topology::from_xml(data + "/core_ultra_7_165h.xml");
     CHECK(t.cpus().size() == 22);
+    CHECK(t.l1().size() == 14 + 2 && t.l1()[0].bytes == 48u << 10);
     CHECK(t.l2().size() == 9);
     CHECK(t.l3().size() == 1 && t.l3()[0].bytes == 24u << 20);
     CHECK(t.kinds().size() == 3);

@@ -24,7 +24,8 @@ Commands
   counters    B1: compares the DRAM counters with loads whose traffic is known (1 min)
   settle      B2: how long before the clocks are steady (3 min)
   bandwidth   B3: read, write and copy bandwidth of the CPU and of the GPU, alone and together (1 min)
-  all         the four of them
+  caches      B3: read and write bandwidth of each cache level of the CPU and of the GPU (2 min)
+  all         the five of them
 
 Options
   --out DIR     where to write the results (default: results/<machine>)
@@ -292,6 +293,37 @@ struct Session
                         100. * (gpu_rate / alone[{ "gpu", x.gpu_op }] - 1.), (cpu + gpu_rate) * 1e-9);
         }
     }
+
+    void caches()
+    {
+        Cache_options o;
+        if (options.quick) o.rounds = 1;
+        const Settings before = conditions();
+        const Cache_bandwidth c = measure_cache_bandwidth(topology, open_gpu(), o, progress);
+        c.save(dir);
+        save_settings(dir, "cache_settings", before);
+        std::printf("\nCaches, GB/s that the program reads or writes, all the threads together\n  %-10s %-5s %10s %8s %9s %9s\n",
+                    "device", "level", "size", "threads", "read", "write");
+        for (const auto& l : c.levels)
+            std::printf("  %-10s %-5s %1s%6zu KB %8s %9.0f %9.0f\n", l.device.c_str(), l.name.c_str(), l.declared ? "" : "~",
+                        l.bytes >> 10, l.threads ? std::to_string(l.threads).c_str() : "-", l.read * 1e-9, l.write * 1e-9);
+        std::printf("  ~: not declared, estimated from where the bandwidth falls\n");
+        if (c.possible.empty())
+            std::printf("\nNo sign of a system cache. One less than about 4 times larger than the last cache above "
+                        "would be missed.\n");
+        else
+            std::printf("\nPossible system cache: look at the curve, and see if the sizes agree\n");
+        for (const auto& p : c.possible)
+            std::printf(
+              "  %-10s ~%4zu MB   read %4.0f, then %4.0f GB/s   write %4.0f, then %4.0f GB/s   noise %.0f%%\n",
+              p.device.c_str(),
+              p.bytes >> 20,
+              p.read * 1e-9,
+              p.dram_read * 1e-9,
+              p.write * 1e-9,
+              p.dram_write * 1e-9,
+              100. * p.noise);
+    }
 };
 }
 
@@ -309,7 +341,7 @@ main(int argc, char** argv)
         const Options o = parse(argc, argv);
         const bool all = o.command == "all";
         if (!all && o.command != "inventory" && o.command != "counters" && o.command != "settle" &&
-            o.command != "bandwidth")
+            o.command != "bandwidth" && o.command != "caches")
             throw std::invalid_argument("unknown command " + o.command);
         Session s(o);
         if (o.use_gpu && !s.chosen) std::cerr << "no integrated GPU found: CPU only\n";
@@ -320,6 +352,7 @@ main(int argc, char** argv)
             s.counters();
         if (all || o.command == "settle") s.settle();
         if (all || o.command == "bandwidth") s.bandwidth();
+        if (all || o.command == "caches") s.caches();
         std::printf("\nresults in %s\n", s.dir.c_str());
     }
     catch (const std::invalid_argument& e)

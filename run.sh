@@ -14,8 +14,7 @@ while true; do
     esac
     shift 2
 done
-if [ -n "$cxx" ] || [ ! -f "$build/CMakeCache.txt" ]; then
-    cmake -S . -B "$build" ${cxx:+"-DCMAKE_CXX_COMPILER=$cxx"}
-fi
+# always: it takes no time when nothing changed, and it repairs a folder whose first cmake was interrupted
+cmake -S . -B "$build" ${cxx:+"-DCMAKE_CXX_COMPILER=$cxx"}
 cmake --build "$build" -j
 exec "$build/uma-bench" all "$@"

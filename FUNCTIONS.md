@@ -6,7 +6,7 @@
 
 The library has two layers:
 
-- **Four benchmarks** (§2). Each answers one question about the machine. Run them first on any new machine.
+- **Five benchmarks** (§2). Each answers one question about the machine. Run them first on any new machine.
 - **Building blocks** (§3): choose CPUs, load the CPU or the GPU, read the counters, compare results. The benchmarks are
   made of them, and so will be your own experiments (§4).
 
@@ -21,6 +21,8 @@ The library has two layers:
 | Know if the DRAM counters can be trusted | `check_counters()` (B1) |
 | Know how long to warm up before measuring | `measure_settling()` (B2) |
 | Know how fast each side reads and writes, alone and together | `measure_bandwidth()` (B3) |
+| Know how fast each cache is, on the CPU and on the GPU | `measure_cache_bandwidth()` (B3) |
+| Know what a write really moves in the DRAM | `check_counters()` (B1), and §2.7 |
 | Choose cores without writing their numbers | `Topology::place()` |
 | Load the DRAM from the CPU | `Cpu_load` |
 | Load the DRAM from the GPU | `Gpu` |
@@ -36,7 +38,8 @@ The library has two layers:
 
 Header: `uma_bench/benchmarks.hpp`. Each function returns its results, and `save(dir)` writes them as CSV files in a folder
 that exists. Nothing is printed. To follow a run, pass a `Progress` function: it receives a line of text at each step. The
-results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `Bandwidth`), whose fields are described in the header.
+results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `Bandwidth`,
+`Cache_bandwidth`), whose fields are described in the header.
 
 **Run them one at a time.** They all measure the DRAM, so two at once would measure each other.
 
@@ -71,7 +74,8 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `
 - **Look at:** `error` for each kernel, and `lines_read_first`: the part of the written lines that the CPU read before writing
   them.
 - **On the laptop:** the counters are right within 1.5%. But the six P-cores together read only a third of the lines before a
-  plain write, while the E-cores read them all. The same C code therefore costs 1.5 times more traffic on the E-cores.
+  plain write, while the E-cores read them all. The same C code therefore costs 1.5 times more traffic on the E-cores. §2.7
+  explains why, and what it changes in the other results.
 - **Throws an exception** if the machine has no DRAM counter. `uma-bench all` then skips B1 and goes on with B2.
 
 | Option (`Counter_check_options`) | Default | Change it to |
@@ -128,13 +132,190 @@ noisy to tell: measure again on a quiet machine, do not guess.
 - **The side that writes wins** when the other one reads. While the cores write, the GPU loses 80% of its reads and the cores
   almost nothing.
 - **The bandwidth is what the program reads and writes.** It can be measured on every machine, even without DRAM counters. The
-  DRAM may move more, because a CPU may read a line before writing it (§2.3).
+  DRAM may move more, because a CPU may read a line before writing it. In this table, the sums of the two rows where the cores
+  write are therefore only the least that the DRAM moved: see §2.7.
 
 | Option (`Bandwidth_options`) | Default | Meaning |
 |---|---|---|
 | `placements` | All the cores of each type, then all the cores | Cores to test. Only the last placement runs with the GPU |
 | `seconds` | 0.5 s | Length of each measure, after 0.3 s of warm-up |
 | `rounds` | 3 | How many times everything is measured. The median is kept, so a short burst of another program does not count |
+
+### 2.6 `measure_cache_bandwidth()`: B3, how fast is each cache?
+
+- **Does:** all the threads of a type of core, then of the GPU, go around a small window of memory again and again. The window
+  grows from a few KB to beyond the last cache: each time it no longer fits in one, the bandwidth falls.
+- **Why:** it says how much a kernel gains when its data stay in a cache, so how much traffic it can spare the DRAM.
+- **On the laptop**, in GB/s, all the threads together:
+
+| | L1, read / write | L2, read / write | L3, read / write | DRAM, read / write (§2.5) |
+|---|---|---|---|---|
+| 6 P-cores | 1103 / 1269 | 760 / 403 | 376 / 198 | 84 / 45 |
+| 8 E-cores | 700 / 674 | 331 / 92 | 88 / 57 | 48 / 30 |
+| 2 low-power E-cores | 156 / 152 | 119 / 41 | none | 18 / 15 |
+| GPU | 2028 / 1745 | 958 / 539 | not measured apart | 79 / 74 |
+
+- **CPU:** each thread has its own window. The size of the caches comes from hwloc, and the window is about halfway between what
+  the level above holds and what this one holds. If the L2 of all the cores together hold as much as the L3, the L3 is measured
+  with fewer cores: see `threads`.
+- **GPU:** all the threads share the same window, so each first-level cache has its own copy of it. Vulkan does not give the size
+  of the caches: `find_cache_levels()` finds them in the curve. `bytes` is then only an
+  estimate, and a cache hardly larger than the one above is missed. Some reads of the L2 are still served by the L1: its real bandwidth is a little lower.
+- **Look at the curve** (`cache_curves.png` in the report) before trusting a level that was found, especially on a new GPU.
+- **System cache** (or SLC): some chips have one more cache in front of the DRAM, shared by the CPU and the GPU, and nothing declares
+  it. `find_possible_cache()` looks for a second step after the last known cache, on every device. The result is in `possible` and
+  in `cache_possible.csv`, not in `levels`: the step may be small, and the curve does not say what causes it.
+  - **Trust it more** if the CPU and the GPU find about the same size. The size is often too small: a cache loses data before it
+    is full. On the laptop, which has no system cache, nothing is found. If only the L2 of a P-core is given as known, the search
+    finds the L3.
+  - **It misses** a cache less than about 4 times larger than what is above it. All the cores together have large caches, so one
+    core is measured alone too. The 4 MB of a Jetson AGX Orin are too small to be seen like this: that needs the latency (B4).
+
+| Option (`Cache_options`) | Default | Meaning |
+|---|---|---|
+| `placements` | All the cores of each type, then one core of the first type | Cores to test, one placement at a time |
+| `seconds` | 0.06 s | Length of each measure. The warm-up, 0.3 s, is done once per device |
+| `rounds` | 3 | How many times everything is measured. The median is kept |
+
+### 2.7 What does a write really cost?
+
+**In short:** every "write" of B3, of the caches and of the figures is an ordinary store, and its bandwidth is what the
+*program* writes. The CPU often has to read the line before it writes it, so the DRAM can move up to twice as much. B1 measures
+this; the other benchmarks do not correct it.
+
+#### Why a write can cause a read
+
+The caches of these CPUs are *write-back*: a store changes the line in the cache, and the DRAM only gets it later. When the line
+is not in the cache yet:
+
+1. The core asks for the line, with the right to change it (*read for ownership*).
+2. The whole line comes from the DRAM: 64 bytes on most CPUs. This is the hidden read.
+3. The store changes the line in the cache.
+4. Later, the line has to leave the cache to make room, and it is written in the DRAM.
+
+One byte written by the program then costs two bytes of DRAM traffic: one read and one written. The read looks useless when the
+program is about to replace the whole line, but one store writes at most 32 bytes here, and the core does not know that the rest
+will follow.
+
+| How the write is done | DRAM reads, per byte written | DRAM writes | Where we see it |
+|---|---|---|---|
+| Write-back, the line is read first (*write-allocate*) | 1 | 1 | E-cores and low-power E-cores |
+| Write-back, the core guesses that the whole line will be replaced and skips the read | Between 0 and 1 | 1 | P-cores, for two lines out of three |
+| Non-temporal store: goes around the caches | 0 | 1 | `WRITE_NT` and `COPY_NT` |
+| Write-through: each store also goes to the next level at once | Depends on the cache | 1 | Not in the L1 of these CPUs |
+
+**How we know that the L1 is not write-through:** each store would also go to the L2, so writing in the L1 could not be faster
+than what the L2 accepts. But the P-cores write 1269 GB/s in the L1 and 403 in the L2, and the E-cores 674 and 92 (§2.6). Even
+if the L2 really moves twice the second number, because of the hidden read, it is far below the first.
+
+**Why some cores skip the read:** this is known on other chips. Arm describes a *write streaming mode* in the manuals of its
+cores, and recent Intel server chips can ask for the right to change a line without its data when the memory is busy
+(*SpecI2M*). We have not checked that the P-cores of the laptop do the same. We only see the result in the counters.
+
+#### What B1 measures on the laptop
+
+GB/s, with all the cores of each type. The traffic of the DRAM comes from its counters, without the traffic of the idle machine:
+
+| | Write | Program writes | DRAM reads | DRAM writes | DRAM total | Lines read first |
+|---|---|---|---|---|---|---|
+| 6 P-cores | ordinary | 44 | 15 | 43 | 59 | 35% |
+| | non-temporal | 70 | 0 | 70 | 70 | none |
+| 8 E-cores | ordinary | 29 | 29 | 29 | 57 | 99% |
+| | non-temporal | 71 | 0 | 71 | 71 | none |
+| 2 low-power E-cores | ordinary | 17 | 17 | 17 | 33 | 101% |
+| | non-temporal | 28 | 0 | 28 | 28 | none |
+| GPU | ordinary | 71 | 0 | 71 | 71 | none |
+
+101% means all of them: the counters are only right within 1.5%. The values are rounded, so the sums may differ by 1.
+
+- **The E-cores are not slow at writing, they do twice the work.** They write 29 GB/s but move 57. Without the hidden read, they
+  write 71 GB/s: 2.4 times as much, and the same as the GPU. The factor is 1.6 on the P-cores and 1.7 on the low-power ones.
+- **The GPU never reads first.** It replaces whole lines and the counters see no read. Its write bandwidth is its real traffic.
+- **Copies have the same problem, in the half that is written.** The E-cores read 99% of these lines first: they copy at 35 GB/s
+  and the DRAM moves 52. The P-cores read only 1% of them, so they skip the read more often in a copy than in a write.
+- **A non-temporal write is not simply better.** The data end up in the DRAM and not in the cache. A program that reads them again
+  soon has to fetch them from the DRAM. This is why the ordinary write stays the reference: it is what most code does.
+
+#### How to read the other results
+
+**B3, CPU and GPU together (§2.5).** The real traffic is between the sum of the table (no line read first) and that sum plus
+the writes of the cores (every line read first). B3 does not save the counters, so we do not know where in between:
+
+| All the cores | GPU | Sum in the table | What the DRAM moved |
+|---|---|---|---|
+| Read | Read | 80 | 80 |
+| Read | Write | 70 | 70: the GPU does not read first |
+| Write | Write | 41 | From 41 to 62 |
+| Write | Read | 53 | From 53 to 89.6. With every line read first it would be 91, more than the peak |
+
+- **Do not say that the DRAM is half used when both write.** 41 GB/s is 46% of the peak, but the traffic may reach 69% of it.
+- **Do not compare the writes of the CPU and of the GPU as if they were traffic.** 39 GB/s by the cores may load the DRAM as much
+  as 78 GB/s by the GPU.
+- **"The side that writes wins" may partly come from this.** The writes of the cores can take up to twice the bandwidth that the
+  table shows, which leaves less for the reads of the GPU. This is a possible explanation, not a result: check it with
+  `WRITE_NT`.
+
+**The caches (§2.6).** The same thing happens between two levels. To write in a window that fits in the L2 but not in the L1,
+each line first comes up from the L2, then goes back down. So 403 GB/s written by the P-cores in the L2 may be about 800 GB/s
+between the L1 and the L2. No counter confirms it here, and non-temporal stores cannot help since they go around the caches. The
+numbers of the L1 do not have this problem: the lines are already there.
+
+**The architecture figure.** In (a), the write arrow gives what the program writes. The hidden read goes the other way on the
+same link and is not drawn. In (b), the CPU part of a bar is too short, as traffic, when the cores write or copy. The caption
+reminds it for the DRAM.
+
+#### On the other machines
+
+They have no DRAM counter that we can read, so the hidden read cannot be measured. We can only compare the bandwidth with what
+it would mean if every line was read first. All the cores, alone, in GB/s:
+
+| | Read | Write | DRAM traffic if every line is read first | Peak | What it says |
+|---|---|---|---|---|---|
+| CIX P1 | 41 | 59 | 119 | 102.4 | **Impossible, so some reads are skipped.** At most 72% of the lines are read first |
+| Jetson AGX Orin | 66 | 96 | 192 | Not declared | Reads probably skipped: it would move three times more in writes than in reads |
+| Apple M1 Ultra | 203 | 212 | 425 | Not declared | Reads probably skipped, for the same reason: twice more |
+| AMD Ryzen AI 9 HX 370 | 96 | 37 | 74 | 120 | Lines probably read first, but a slow write can have other causes |
+
+Only the first line is a proof. The peak comes from the memory modules, as the firmware describes them (`dram_peak()`, §3.6).
+
+#### What to do in an experiment
+
+| You want | Use |
+|---|---|
+| What ordinary code gets | `WRITE`, and say that it is the bandwidth of the program |
+| A write whose DRAM traffic is known, on x86 | `WRITE_NT` |
+| To know if the hidden read explains a result | Both, and compare. If the GPU loses less with `WRITE_NT` for the same bytes written, the read was a part of the cause |
+| A write whose DRAM traffic is known, on Arm | The GPU. On the CPU, `WRITE_NT` is only a hint: without counters, nothing proves that the read was skipped |
+| The real traffic, on the laptop | The counters, around the run: |
+
+```cpp
+#include <cstdio>
+
+#include <uma_bench/counters.hpp>
+#include <uma_bench/cpu_load.hpp>
+#include <uma_bench/topology.hpp>
+
+using namespace uma_bench;
+
+int main()
+{
+    const Topology topology = Topology::detect();
+    Cpu_load cpu(topology.place(Placement::parse("E:0")), 256 << 20); // all the E-cores, 256 MB each
+    const Counters counters;
+    for (const Cpu_op op : { Cpu_op::WRITE, Cpu_op::WRITE_NT })
+    {
+        cpu.run_for(op, 0.3); // warm-up, see B2
+        const Sample before = counters.read();
+        const Run run = cpu.run_for(op, 1.);
+        const Sample d = counters.read() - before;
+        if (!d.dram_read || !d.dram_write) return 1; // no counter on this machine
+        std::printf("%-8s: the program writes %.1f GB/s, the DRAM reads %.1f and writes %.1f\n", to_string(op),
+                    run.bytes_per_second() * 1e-9, *d.dram_read / d.time * 1e-9, *d.dram_write / d.time * 1e-9);
+    }
+}
+```
+
+The counters see the whole machine. For a precise number, also measure the idle traffic and subtract it, as B1 does.
 
 ---
 
@@ -183,6 +364,7 @@ their size.
 | `run(op, passes)` | Goes *passes* times over the memory | The **bytes** are known: check counters, compare durations |
 | `run_for(op, seconds)` | Repeats passes until the time is over | The **duration** is known: warm up, or load the DRAM while something else is measured |
 | `set_compute_iterations(n)`, `compute_iterations()` | Set or read the length of a `COMPUTE` pass | Give it the duration of a memory pass, for a fair comparison |
+| `set_window(bytes, laps)`, `window()` | A pass goes *laps* times over the first *bytes* bytes of each thread | Load a cache and not the DRAM. One lap in the L1 is shorter than reading the clock |
 | `bytes_per_thread()`, `threads()` | Real size and number of threads | Compute the total memory (the size is rounded up to 4 KiB) |
 | `Cpu_load::instruction_set()` | Kernels in use: `avx2`, `sse2` or `neon` | Save it with the results: two machines may not run the same code |
 
@@ -191,13 +373,14 @@ their size.
 | `Cpu_op` | DRAM reads | DRAM writes | Why choose it |
 |---|---|---|---|
 | `READ` | 1 | 0 | The simplest load, with no doubt about its traffic |
-| `WRITE` | Up to 1 | 1 | What ordinary code does. Its reads depend on the core and on the load (§2.3) |
+| `WRITE` | Up to 1 | 1 | What ordinary code does. Its reads depend on the core and on the load (§2.7) |
 | `WRITE_NT` | 0 | 1 | Writes only, when the traffic must be known |
 | `COPY` | Up to 1 | 0.5 | What `memcpy` and many pipeline stages look like. Same doubt as `WRITE` |
 | `COPY_NT` | 0.5 | 0.5 | As many reads as writes, when the traffic must be known |
 | `COMPUTE` | 0 | 0 | **The control.** If it slows the other side down too, the cause is not the memory but the clocks or the power |
 
-`NT` means non-temporal: the write goes around the caches. On Arm it is only a hint, which the CPU may ignore.
+`NT` means non-temporal: the write goes around the caches. On Arm it is only a hint, which the CPU may ignore. §2.7 compares
+both kinds of writes.
 
 ### 3.3 Loading the GPU: `gpu.hpp`
 
@@ -208,7 +391,8 @@ their size.
 | `run(op, passes)`, `run_for(op, seconds)` | Same as for the CPU | Same reasons. Kernels are queued in advance, so the load has no gaps, and the GPU's own clock times them |
 | `verify()` | Runs the kernels and checks what they wrote | Do it once per machine: a driver bug could give a fast but wrong kernel. Returns `false` if the CPU cannot see that memory |
 | `set_compute_iterations(n)`, `compute_iterations()` | Set or read the length of a `COMPUTE` pass | Same as for the CPU |
-| `info()`, `bytes()`, `memory_type()` | What was really opened and allocated | The driver may limit the size you asked for: save the real one |
+| `set_window(window, laps)`, `window()` | `READ` and `WRITE` go around the first *window* bytes, the same for all the threads | Load a cache of the GPU and not the DRAM |
+| `info()`, `bytes()`, `all_bytes()`, `memory_type()` | What was really opened and allocated | The driver may limit the size you asked for: save the real one |
 
 The kernels are `READ`, `WRITE`, `COPY` and `COMPUTE`. A GPU writes whole lines without reading them, so there is no `NT`
 version, and the traffic of `WRITE` is known.
@@ -217,6 +401,7 @@ version, and the traffic of `WRITE` is known.
 |---|---|---|
 | `groups` | 1024 groups of 64 threads | **Make the GPU ask for less bandwidth.** Fewer groups move the same bytes with fewer threads at once |
 | `bytes` | 256 MB | Change the duration of a pass, thus how finely you can observe the load |
+| `parts` | 4, so 1 GB in all | The passes take turns on this many memories of `bytes`. With 1, a large system cache (96 MB on an M1 Ultra) may serve a part of the load, which then is not only DRAM |
 | `memory_type` | Local to the GPU, visible to the CPU if possible | Compare cached and uncached memory |
 
 **On the laptop, `groups` only matters below about 16.** A GPU copy alone reaches 66 GB/s with 1024 groups, 61 with 16, 24
@@ -234,7 +419,8 @@ Both `run()` and `run_for()` return a `Run`:
 | `seconds`, `bytes` | Totals | Compare with the counters |
 
 `expected_traffic(op, bytes)` gives the DRAM reads and writes that a kernel should cause, as a `Traffic` whose `total()` adds
-both. Use it to compare a run with the counters, or to know one side's traffic, since the counters only give the sum.
+both. Use it to compare a run with the counters, or to know one side's traffic, since the counters only give the sum. For
+`WRITE` and `COPY` it assumes that every line is read first, so it gives the most that the DRAM can move (§2.7).
 
 `to_string()` gives the name of a kernel or of a distance, for tables and files.
 
@@ -329,13 +515,14 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 
 | Command | What it runs | Time |
 |---|---|---|
-| `./run.sh` | Builds if needed, then B0 to B3 | 5 min |
+| `./run.sh` | Builds if needed, then B0 to B3 | 7 min |
 | `build/uma-bench inventory` | `save_inventory()`, `verify()`, then B0 | 5 s |
 | `build/uma-bench counters` | `measure_background()`, then B1 | 1 min |
 | `build/uma-bench settle` | `measure_background()`, then B2 | 3 min |
 | `build/uma-bench bandwidth` | `measure_background()`, then B3 | 1 min |
+| `build/uma-bench caches` | `measure_background()`, then the caches of B3 | 2 min |
 | `scripts/report.py results/<machine>` | Tables and figures, in `report.md` | |
-| `scripts/snapshot.py results/<machine>` | A simple picture: who shares what, and who gets how much bandwidth. The details are in `report.md` | |
+| `scripts/snapshot.py results/<machine>` | `NAME_architecture.svg` and `.png`, where `NAME` is a short name such as `M1u` or `AI370`: (a) caches and memory with the bandwidth of each level, (b) how the CPU and the GPU share the DRAM. The caption is in the `.txt` file. `--out FILE.pdf` for a paper | |
 | `sudo scripts/clocks.sh lock`, then `restore` | Fixes the clocks, then puts them back | |
 
 `uma-bench` also takes `--out DIR`, `--gpu NAME`, `--no-gpu`, `--drift S` and `--quick`. Without `--out`, a new run replaces the
@@ -347,6 +534,8 @@ previous results of the machine.
 
 - **Measure memory latency.** `measure_neighbours()` times the exchange between two CPUs, not an access to the DRAM. This is
   B4 and B5.
+- **Give the DRAM traffic of the writes in B3.** `measure_bandwidth()` only uses the ordinary write and does not save the
+  counters. Only B1 has the non-temporal write and the real traffic (§2.7).
 - **Load at a chosen rate.** A load goes as fast as it can. The only controls are the number of CPU threads and the number of
   GPU groups. B6 needs a rate that can be set.
 - **Split the counted traffic** between the CPU and the GPU. Each side's traffic must be computed with `expected_traffic()`.

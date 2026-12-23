@@ -29,8 +29,28 @@ main()
         small.bytes = 8u << 20;
         small.groups = groups;
         Gpu gpu(*chosen, small);
-        CHECK(gpu.bytes() == small.bytes);
+        CHECK(gpu.bytes() == small.bytes && gpu.all_bytes() == 4 * small.bytes);
         if (gpu.memory_type().host_visible) CHECK(gpu.verify());
+    }
+    {
+        Gpu_options small;
+        small.bytes = 1u << 20;
+        small.parts = 2;
+        Gpu gpu(*chosen, small);
+        CHECK(gpu.bytes() == small.bytes && gpu.all_bytes() == 2 * small.bytes);
+        for (const size_t window : { (size_t)1024, (size_t)100000, gpu.all_bytes() }) // 100000: rounded up to 98 KiB
+        {
+            gpu.set_window(window, 1000);
+            CHECK(gpu.window() >= window && gpu.window() < window + 1024);
+            if (gpu.memory_type().host_visible) CHECK(gpu.verify());
+            const Run r = gpu.run(Gpu_op::READ, 2);
+            CHECK(r.bytes >= 2. * 1000. * (double)gpu.window() && r.bytes_per_second() > 1e8);
+        }
+        CHECK(gpu.run(Gpu_op::COPY, 2).bytes == 2. * (double)gpu.bytes()); // no window for the copies
+        CHECK_THROWS(gpu.set_window(gpu.all_bytes() + 1, 1));
+        CHECK_THROWS(gpu.set_window(1024, 0));
+        gpu.set_window(0, 0);
+        CHECK(gpu.run(Gpu_op::READ, 2).bytes == 2. * (double)gpu.bytes());
     }
     Gpu gpu(*chosen);
     for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })

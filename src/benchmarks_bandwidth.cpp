@@ -13,23 +13,6 @@ namespace
 {
 constexpr double warm_up = 0.3; // seconds, not counted: B2 finds copies steady well before that
 
-// Bytes per second during the 'seconds' that follow the warm-up. Only what all the threads do at the same time counts:
-// not the end, when the fast ones have finished.
-double
-steady_rate(const Run& run, const double seconds)
-{
-    size_t passes = 0;
-    double overlap = 0.; // in passes
-    for (const auto& thread : run.passes)
-        for (const auto& p : thread)
-        {
-            const double from = std::max(p.start, warm_up), to = std::min(p.start + p.seconds, warm_up + seconds);
-            if (to > from) overlap += (to - from) / p.seconds;
-            passes++;
-        }
-    return run.bytes / (double)passes * overlap / seconds;
-}
-
 Bandwidth
 one_round(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, const Progress& say)
 {
@@ -47,14 +30,15 @@ one_round(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, 
         for (const auto op : { Cpu_op::READ, Cpu_op::WRITE, Cpu_op::COPY })
         {
             say(device + ", " + to_string(op));
-            result.alone.push_back({ device, to_string(op), steady_rate(cpu->run_for(op, duration), o.seconds) });
+            const Run run = cpu->run_for(op, duration);
+            result.alone.push_back({ device, to_string(op), steady_rate(run, warm_up, o.seconds) });
         }
     }
     if (!gpu) return result;
     for (const auto op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
     {
         say(std::string("gpu, ") + to_string(op));
-        result.alone.push_back({ "gpu", to_string(op), steady_rate(gpu->run_for(op, duration), o.seconds) });
+        result.alone.push_back({ "gpu", to_string(op), steady_rate(gpu->run_for(op, duration), warm_up, o.seconds) });
     }
     const std::vector<std::pair<Cpu_op, Gpu_op>> mixes = { { Cpu_op::READ, Gpu_op::READ },
                                                           { Cpu_op::WRITE, Gpu_op::WRITE },
@@ -66,8 +50,9 @@ one_round(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, 
         say(device + ", " + to_string(mix.first) + ", with gpu, " + to_string(mix.second));
         auto gpu_run = std::async(std::launch::async, [&] { return gpu->run_for(mix.second, duration); });
         const Run cpu_run = cpu->run_for(mix.first, duration);
-        result.together.push_back({ device, to_string(mix.first), to_string(mix.second), steady_rate(cpu_run, o.seconds),
-                                    steady_rate(gpu_run.get(), o.seconds) });
+        result.together.push_back({ device, to_string(mix.first), to_string(mix.second),
+                                    steady_rate(cpu_run, warm_up, o.seconds),
+                                    steady_rate(gpu_run.get(), warm_up, o.seconds) });
     }
     return result;
 }

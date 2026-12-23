@@ -44,6 +44,12 @@ class UMA_BENCH_EXPORT Cpu_load
     // Each thread starts new passes until 'seconds' have elapsed.
     Run run_for(Cpu_op op, double seconds);
 
+    // For the caches: from now on, a pass goes 'laps' times over the first 'bytes' bytes of the memory of each thread. Once
+    // over a few KB would be shorter than reading the clock. 'bytes' is rounded up to 4 KiB; 0: back to once over all the
+    // memory.
+    void set_window(size_t bytes, size_t laps);
+    size_t window() const; // 0: none
+
     void set_compute_iterations(size_t n); // length of a COMPUTE pass
     size_t compute_iterations() const;
     size_t bytes_per_thread() const;

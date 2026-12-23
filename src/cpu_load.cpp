@@ -65,6 +65,8 @@ struct Cpu_load::Impl
         Cpu_op op = Cpu_op::READ;
         size_t passes = 0;   // 0: until 'seconds'
         double seconds = 0.;
+        size_t bytes = 0; // of each thread that a pass goes over
+        size_t laps = 1;  // how many times
     };
     struct Worker
     {
@@ -74,6 +76,7 @@ struct Cpu_load::Impl
     };
 
     size_t bytes;
+    size_t window = 0, laps = 1; // see set_window()
     size_t iterations = 1000000;
     std::vector<Worker> workers;
 
@@ -102,7 +105,7 @@ struct Cpu_load::Impl
             if (w.thread.joinable()) w.thread.join();
     }
 
-    void pass(const Kernels& k, const Cpu_op op, char* const p) const
+    void lap(const Kernels& k, const Cpu_op op, char* const p, const size_t bytes) const
     {
         const size_t half = bytes / 2;
         switch (op)
@@ -162,7 +165,8 @@ struct Cpu_load::Impl
             double t = begin;
             while (j.passes ? w.passes.size() < j.passes : t < begin + j.seconds)
             {
-                pass(k, j.op, memory->data);
+                for (size_t i = 0; i < j.laps; i++)
+                    lap(k, j.op, memory->data, j.bytes);
                 const double end = now_s();
                 w.passes.push_back({ t, end - t });
                 t = end;
@@ -172,8 +176,10 @@ struct Cpu_load::Impl
         }
     }
 
-    Run execute(const Job& j)
+    Run execute(const Cpu_op op, const size_t passes_each, const double seconds)
     {
+        const bool whole = !window || op == Cpu_op::COMPUTE;
+        const Job j{ op, passes_each, seconds, whole ? bytes : window, whole ? 1 : laps };
         {
             std::unique_lock<std::mutex> lock(mutex);
             job = j;
@@ -201,7 +207,7 @@ struct Cpu_load::Impl
                 p.start -= begin;
         }
         r.seconds = end - begin;
-        if (j.op != Cpu_op::COMPUTE) r.bytes = (double)passes * (double)bytes;
+        if (op != Cpu_op::COMPUTE) r.bytes = (double)passes * (double)j.bytes * (double)j.laps;
         if (mhz > 0.) r.mhz = mhz;
         return r;
     }
@@ -234,14 +240,30 @@ Run
 Cpu_load::run(const Cpu_op op, const size_t passes)
 {
     if (!passes) throw std::invalid_argument("Cpu_load::run: 0 passes");
-    return impl->execute({ op, passes, 0. });
+    return impl->execute(op, passes, 0.);
 }
 
 Run
 Cpu_load::run_for(const Cpu_op op, const double seconds)
 {
     if (!(seconds > 0.)) throw std::invalid_argument("Cpu_load::run_for: the duration must be positive");
-    return impl->execute({ op, 0, seconds });
+    return impl->execute(op, 0, seconds);
+}
+
+void
+Cpu_load::set_window(const size_t bytes, const size_t laps)
+{
+    const size_t rounded = (bytes + 4095) / 4096 * 4096;
+    if (rounded > impl->bytes) throw std::invalid_argument("Cpu_load::set_window: larger than the memory of a thread");
+    if (bytes && !laps) throw std::invalid_argument("Cpu_load::set_window: 0 laps");
+    impl->window = rounded;
+    impl->laps = laps;
+}
+
+size_t
+Cpu_load::window() const
+{
+    return impl->window;
 }
 
 void

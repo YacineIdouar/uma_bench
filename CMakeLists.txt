@@ -27,10 +27,7 @@ find_package(PkgConfig REQUIRED)
 set(UMA_BENCH_HWLOC_SPEC "hwloc>=2.4" "hwloc<3")
 pkg_check_modules(hwloc REQUIRED IMPORTED_TARGET ${UMA_BENCH_HWLOC_SPEC})
 
-set(mipp_include ${CMAKE_CURRENT_SOURCE_DIR}/lib/MIPP/include)
-if(NOT EXISTS ${mipp_include}/mipp.h)
-    message(FATAL_ERROR "lib/MIPP is empty. Run: git submodule update --init")
-endif()
+include(cmake/mipp.cmake) # sets mipp_include
 
 # ------------------------------------------------------------------------------------------------------------ library
 # apart, because the tests use these objects too
@@ -47,6 +44,7 @@ add_library(uma_bench
     src/benchmarks_neighbours.cpp
     src/benchmarks_settle.cpp
     src/benchmarks_bandwidth.cpp
+    src/benchmarks_caches.cpp
     src/counters.cpp
     src/cpu_load.cpp
     src/machine.cpp
@@ -90,7 +88,7 @@ if(UMA_BENCH_VULKAN)
     # Vulkan structures are written { sType }: the other fields are zero, which is what Vulkan wants
     set_source_files_properties(src/gpu_vulkan.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     set(embed ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake)
-    foreach(shader load compute)
+    foreach(shader load window compute)
         set(comp ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.comp)
         set(spv ${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.spv)
         set(header ${generated}/shaders/${shader}_spv.hpp)

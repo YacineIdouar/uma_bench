@@ -49,6 +49,17 @@ Gpu::run_for(Gpu_op, double)
 }
 
 void
+Gpu::set_window(size_t, size_t)
+{
+}
+
+size_t
+Gpu::window() const
+{
+    return 0;
+}
+
+void
 Gpu::set_compute_iterations(uint32_t)
 {
 }
@@ -73,6 +84,12 @@ Gpu::info() const
 
 size_t
 Gpu::bytes() const
+{
+    return 0;
+}
+
+size_t
+Gpu::all_bytes() const
 {
     return 0;
 }

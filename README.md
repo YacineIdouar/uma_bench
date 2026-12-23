@@ -11,22 +11,71 @@ library, with a small command-line program on top. The reasons behind each bench
 | B1 | DRAM counters against loads whose traffic is known | done |
 | B2 | How long before the clocks are steady | done |
 | B3 | Read, write and copy bandwidth of the CPU and of the GPU, alone and together | done with all the cores; no search for the best number of threads |
+| | Read and write bandwidth of each cache level, on the CPU and on the GPU | done |
 | B4–B8 | Latency, sharing, power, prediction | not started |
 
 ## Build and run
 
-Needs CMake 3.20, a C++17 compiler, hwloc 2.4 or later (not 3) and, for the GPU, Vulkan and `glslc`. The CPU kernels use
-[MIPP](https://github.com/aff3ct/MIPP) (version 1, branch `master`), a git submodule.
+### Packages to install
+
+Arch Linux:
 
 ```sh
-git submodule update --init                  # once after cloning, or after pulling a version that did not have MIPP
+sudo pacman -S --needed base-devel git cmake hwloc vulkan-headers vulkan-icd-loader shaderc \
+    python python-jinja python-jsonschema python-matplotlib
+sudo pacman -S --needed vulkan-intel         # the driver of the GPU: or vulkan-radeon, or vulkan-asahi
+```
+
+Ubuntu 24.04, Debian 12, or later:
+
+```sh
+sudo apt install build-essential git cmake pkg-config libhwloc-dev libvulkan-dev glslc mesa-vulkan-drivers \
+    python3 python3-jinja2 python3-jsonschema python3-matplotlib
+```
+
+Fedora, and Fedora Asahi Remix on a Mac:
+
+```sh
+sudo dnf install gcc-c++ make git cmake pkgconf-pkg-config hwloc-devel vulkan-headers vulkan-loader-devel glslc \
+    mesa-vulkan-drivers python3 python3-jinja2 python3-jsonschema python3-matplotlib
+```
+
+| What | Version | Needed for |
+|---|---|---|
+| C++ compiler, CMake, `make`, `pkg-config`, `git` | C++17, CMake 3.20 | The build |
+| hwloc, with its headers | 2.4 or later, but not 3 | The cores and the caches |
+| Vulkan headers and loader, `glslc` | Vulkan 1.1 | The GPU side. Without them: `cmake -B build -DUMA_BENCH_VULKAN=OFF`, for the CPU only |
+| Vulkan driver of the GPU | | Running on the GPU. Mesa has those of Intel, AMD and Apple GPUs. Those of NVIDIA GPUs, of a Jetson and of a recent Mali come with the system of the vendor |
+| Python with `jinja2` and `jsonschema` | Python 3.9 | The headers of MIPP, generated once |
+| `matplotlib` | | `scripts/report.py` and `scripts/snapshot.py`. Not needed on a machine that only measures |
+
+- **Ubuntu 22.04** has no `glslc` package. Take it from the [Vulkan SDK](https://vulkan.lunarg.com/), or build without the
+  GPU.
+- **Check the GPU** with `vulkaninfo --summary` (package `vulkan-tools`): it must be in the list.
+- **Font of the figures:** Libertinus Serif if it is installed (`otf-libertinus` on Arch), otherwise STIX, which comes with
+  `matplotlib`.
+- **Root** is only needed to install these packages, to open the DRAM counters and to fix the clocks (below).
+
+[MIPP](https://github.com/aff3ct/MIPP) (version 2.6.0, branch `develop`), for the CPU kernels, is a git submodule: there is
+nothing to install. It does not store its headers, so the first `cmake` generates them in `lib/MIPP/include`, in about 20 s.
+Let it finish: if it is interrupted, the build then says that there is no `Makefile`, and `cmake -B build` must be run again. If
+`jinja2` or `jsonschema` is missing, `cmake` installs both in the build folder, which needs a network (and `python3-venv` on
+Ubuntu and Debian). On a machine without one, unpack `mipp-v2.6.0-headers.tar.gz` from the
+[releases](https://github.com/aff3ct/MIPP/releases) and add `-DUMA_BENCH_MIPP_INCLUDE=<folder of mipp.hpp>`.
+
+### Build, test and run
+
+```sh
+git submodule update --init                  # once after cloning, and after pulling a version that moves MIPP
 cmake -B build && cmake --build build -j     # another compiler: cmake -B build -DCMAKE_CXX_COMPILER=clang++
 ctest --test-dir build
 
-./run.sh                                     # builds if needed, then runs B0 to B3 (5 min)
+./run.sh                                     # builds if needed, then runs B0 to B3 (7 min)
 ./run.sh --build build-clang --cxx clang++   # the same, with another build folder and another compiler
 scripts/report.py results/<machine>          # tables and figures in report.md
-scripts/snapshot.py results/<machine>        # a simple picture: who shares what, who gets how much bandwidth
+scripts/snapshot.py results/<machine>        # M1u_architecture.svg/.png/.txt for example: caches, memory, bandwidths; caption
+
+build/uma-bench caches                       # one benchmark alone, here the caches: adds its files to results/<machine>
 ```
 
 No root needed, but Linux must open the DRAM counters: `sysctl kernel.perf_event_paranoid` must give 0 or less.
@@ -36,7 +85,7 @@ the traffic of the others before each benchmark, saves it with the results, and 
 
 ### Fixed clocks
 
-The only step that needs root. `restore` puts back exactly what was there; a reboot does too.
+The only step of a measurement that needs root. `restore` puts back exactly what was there; a reboot does too.
 
 ```sh
 sudo scripts/clocks.sh lock                  # or with --cpu, --uncore, --gpu MHZ; --dry-run shows without writing
@@ -83,6 +132,10 @@ CMake options: `BUILD_SHARED_LIBS`, `UMA_BENCH_VULKAN` (OFF: CPU only), `UMA_BEN
 - **Placements** are written `KIND:THREADS[:apart|together][:siblings]`. Kinds are `P`, `E`, `LPE` on Intel, and `all`; 0
   threads means as many as possible. One thread per core unless `siblings` is given.
 - **Bytes** are those that a kernel touches: a copy of *n* bytes touches 2*n*.
+- **Cache sizes** come from hwloc for the CPU. Vulkan gives none for the GPU, and some Arm boards declare none: they are
+  then found where the bandwidth falls, and written with a `~`.
+- **A system cache**, shared by the CPU and the GPU, is declared by no machine. `caches` looks for one and calls it *possible*: check
+  it on the curve. See [FUNCTIONS.md](FUNCTIONS.md), §2.6.
 - **A normal CPU write** may or may not read the line first, depending on the core and on the load. Use the
   non-temporal kernels (`WRITE_NT`, `COPY_NT`) when the traffic must be known.
 - **Counters** exist for Intel laptop and desktop chips only for now. Elsewhere B1 is skipped; B0 and B2 run.

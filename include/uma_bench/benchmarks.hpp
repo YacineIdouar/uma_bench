@@ -212,4 +212,69 @@ struct Bandwidth // in bytes that the program reads and writes, per second. The 
 UMA_BENCH_EXPORT Bandwidth
 measure_bandwidth(const Topology& topology, Gpu* gpu, const Bandwidth_options& options = {},
                   const Progress& progress = {});
+
+// ------------------------------------------------------------------------------------ B3, caches: how fast is each level?
+struct Cache_options
+{
+    // See Placement. Empty: all the cores of each type, one type at a time, then one core of the first type: its own
+    // caches are small next to a system cache, those of all the cores together are not.
+    std::vector<std::string> placements;
+    double seconds = 0.06;               // of each measure
+    size_t rounds = 3;                   // all the measures, this many times; the median is kept
+};
+
+struct Cache_bandwidth // in bytes that the program reads or writes, per second, all the threads together
+{
+    struct Point // all the threads go around a window, again and again
+    {
+        std::string device;  // "cpu P:0" or "gpu"
+        size_t window = 0;   // bytes. CPU: each thread has its own. GPU: the same one for all the threads
+        double read = 0., write = 0.;
+    };
+    struct Level
+    {
+        std::string device;
+        std::string name;      // "L1", "L2", "L3"
+        bool declared = false; // false: found in the points, because nothing gives its size (every GPU, some Arm boards)
+        // Size of one cache. If it was found: the largest window before the bandwidth falls, which is only an estimate; for
+        // a CPU, that is the part of one thread.
+        size_t bytes = 0;
+        size_t threads = 0;    // CPU: fewer than the placement if the level above would hold everything. GPU: 0
+        size_t window = 0;     // of the measure
+        double read = 0., write = 0.;
+    };
+    // A step of the curve after the last known cache. Often a system cache, in front of the DRAM and shared by the CPU
+    // and the GPU, which nothing declares. The step may be small, and a curve does not say what causes it: look at the
+    // figure, and see if several devices find about the same size.
+    struct Possible
+    {
+        std::string device;
+        size_t bytes = 0;                       // of all the threads together: the largest window before the fall
+        double read = 0., write = 0.;           // before the fall
+        double dram_read = 0., dram_write = 0.; // after it
+        double noise = 0.; // how far the points are from the two parts of the curve, relative; the step is larger
+    };
+    std::vector<Point> points; // by device, then from the smallest window to the largest
+    std::vector<Level> levels; // by device, then from the L1 on. The DRAM is not one of them
+    std::vector<Possible> possible; // at most one per device
+
+    // cache_curves.csv, cache_levels.csv, cache_possible.csv
+    UMA_BENCH_EXPORT void save(const std::string& dir) const;
+};
+
+// The analysis alone, on the points of one device: the windows between which the bandwidth hardly changes. The last flat
+// part is taken for the DRAM. A cache hardly larger than what is above it has no flat part, and is missed.
+UMA_BENCH_EXPORT std::vector<Cache_bandwidth::Level>
+find_cache_levels(const std::vector<Cache_bandwidth::Point>& points);
+
+// Looks for one more cache on the points of one device, after a 'known' window that fills the last known cache. A cache
+// less than about 4 times larger than 'known' is missed: the end of the known one hides it. 'bytes' is in the unit of
+// the windows, and often below the real size: a cache loses data before it is full.
+UMA_BENCH_EXPORT std::optional<Cache_bandwidth::Possible>
+find_possible_cache(const std::vector<Cache_bandwidth::Point>& points, size_t known);
+
+// 'gpu' may be null: CPU only. Its memory limits the largest window.
+UMA_BENCH_EXPORT Cache_bandwidth
+measure_cache_bandwidth(const Topology& topology, Gpu* gpu, const Cache_options& options = {},
+                        const Progress& progress = {});
 }

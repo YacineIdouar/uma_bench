@@ -59,6 +59,8 @@ expected_traffic(Gpu_op op, double bytes);
 struct Gpu_options
 {
     size_t bytes = 256u << 20; // memory that a pass goes over
+    unsigned parts = 4; // the passes take turns on this many such memories, so that a large system cache does not
+                        // hold what comes next. At most 4; fewer if the driver or the memory does not allow it
     unsigned groups = 1024;    // work groups of 64 threads
     int memory_type = -1;      // index of a Gpu_memory_type; -1: local to the GPU, and visible to the CPU if possible
 };
@@ -76,15 +78,23 @@ class UMA_BENCH_EXPORT Gpu
     Run run(Gpu_op op, size_t passes);
     Run run_for(Gpu_op op, double seconds);
 
+    // For the caches: from now on, every thread of a READ or WRITE pass goes around the first 'window' bytes of
+    // all_bytes(), and all of them together touch about 'laps' times that size. A window that fits in a cache stays in
+    // it, one copy per cache. 'window' is rounded up to 1 KiB; 0: back to one pass over bytes(). COPY does not change.
+    void set_window(size_t window, size_t laps);
+    size_t window() const; // 0: none
+
     void set_compute_iterations(uint32_t n); // length of a COMPUTE pass
     uint32_t compute_iterations() const;
 
-    // Runs each memory kernel and compares the memory with what it should hold. Throws if they differ; returns false if
-    // the CPU cannot see that memory.
+    // Runs each memory kernel and compares the memory with what it should hold, also in the window if there is one: keep
+    // it below a few MB, every thread goes around it. Throws if they differ; returns false if the CPU cannot see that
+    // memory.
     bool verify();
 
     const Gpu_info& info() const;
-    size_t bytes() const;
+    size_t bytes() const;     // that a pass goes over
+    size_t all_bytes() const; // with all the parts
     const Gpu_memory_type& memory_type() const;
 
   private:

@@ -10,6 +10,7 @@
 #include "gpu_common.hpp"
 #include "shaders/compute_spv.hpp"
 #include "shaders/load_spv.hpp"
+#include "shaders/window_spv.hpp"
 #include "uma_bench/results.hpp"
 
 namespace uma_bench
@@ -17,7 +18,8 @@ namespace uma_bench
 namespace
 {
 constexpr uint32_t group_size = 64; // local_size_x of the shaders
-constexpr size_t in_flight = 3;     // launches queued at the same time
+constexpr size_t vec4_size = 16;    // what a thread reads or writes at a time
+constexpr size_t in_flight = 4;     // launches queued at the same time, each one on its part of the memory
 constexpr uint64_t timeout_ns = 20'000'000'000;
 
 void
@@ -161,8 +163,9 @@ is_usable(const VkPhysicalDevice device)
 
 struct Push
 {
-    uint32_t n;
-    uint32_t iterations;
+    uint32_t n;          // vec4 to go over
+    uint32_t iterations; // of compute.comp; for window.comp, vec4 that each thread touches
+    uint32_t base;       // of load.comp: where the part starts, in vec4
 };
 }
 
@@ -206,9 +209,12 @@ struct Gpu::Impl
 
     Gpu_info info;
     Gpu_memory_type type;
-    size_t bytes = 0;
+    size_t bytes = 0; // of a part
+    size_t parts = 1; // one after the other in the buffer; launch i goes over part i % parts
     uint32_t groups = 0;
     uint32_t iterations = 1000;
+    size_t window = 0;  // bytes, 0: none
+    uint32_t steps = 0; // vec4 that each thread touches in the window
 
     Instance instance;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -220,7 +226,8 @@ struct Gpu::Impl
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkPipeline pipelines[4] = {}; // indexed by Gpu_op
+    VkPipeline pipelines[4] = {};        // indexed by Gpu_op
+    VkPipeline window_pipelines[2] = {}; // READ and WRITE in a window
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
     Slot slots[in_flight];
@@ -234,6 +241,8 @@ struct Gpu::Impl
         vkDestroyQueryPool(device, queries, nullptr);
         vkDestroyCommandPool(device, command_pool, nullptr);
         for (const auto p : pipelines)
+            vkDestroyPipeline(device, p, nullptr);
+        for (const auto p : window_pipelines)
             vkDestroyPipeline(device, p, nullptr);
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
@@ -298,11 +307,16 @@ struct Gpu::Impl
         // whole vec4, the same number in both halves
         bytes = std::min<size_t>(o.bytes, p.limits.maxStorageBufferRange) / 4096 * 4096;
         if (!bytes) throw std::invalid_argument("Gpu: the memory must be at least 4096 bytes");
+        size_t heap = 0;
+        for (const auto& t : info.memory_types)
+            if (t.device_local && (o.memory_type < 0 || o.memory_type == t.index)) heap = std::max(heap, t.heap_bytes);
+        const size_t room = std::min<size_t>(p.limits.maxStorageBufferRange, heap / 4) / bytes;
+        parts = std::clamp<size_t>(std::min<size_t>(o.parts, room), 1, in_flight);
         groups = std::min(o.groups, p.limits.maxComputeWorkGroupCount[0]);
         if (!groups) throw std::invalid_argument("Gpu: 0 work groups");
 
         VkBufferCreateInfo buffer_info{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-        buffer_info.size = bytes;
+        buffer_info.size = bytes * parts;
         buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         check(vkCreateBuffer(device, &buffer_info, nullptr, &buffer), "vkCreateBuffer()");
         VkMemoryRequirements needs;
@@ -365,30 +379,40 @@ struct Gpu::Impl
         layout_info.pPushConstantRanges = &push;
         check(vkCreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout()");
 
-        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY, Gpu_op::COMPUTE })
-        {
-            const bool compute = op == Gpu_op::COMPUTE;
-            VkShaderModuleCreateInfo module_info{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-            module_info.codeSize = compute ? sizeof(shaders::compute_spv) : sizeof(shaders::load_spv);
-            module_info.pCode = (const uint32_t*)(compute ? shaders::compute_spv : shaders::load_spv);
-            VkShaderModule module;
-            check(vkCreateShaderModule(device, &module_info, nullptr, &module), "vkCreateShaderModule()");
-            const uint32_t constant = (uint32_t)op;
-            const VkSpecializationMapEntry entry{ 0, 0, sizeof(constant) };
-            const VkSpecializationInfo constants{ 1, &entry, sizeof(constant), &constant };
-            VkComputePipelineCreateInfo pipeline{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-            pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            pipeline.stage.module = module;
-            pipeline.stage.pName = "main";
-            pipeline.stage.pSpecializationInfo = compute ? nullptr : &constants;
-            pipeline.layout = pipeline_layout;
-            const VkResult r =
-              vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pipelines[(size_t)op]);
-            vkDestroyShaderModule(device, module, nullptr);
-            check(r, "vkCreateComputePipelines()");
-        }
+        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
+            pipelines[(size_t)op] = build_pipeline(shaders::load_spv, sizeof(shaders::load_spv), &op);
+        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE })
+            window_pipelines[(size_t)op] = build_pipeline(shaders::window_spv, sizeof(shaders::window_spv), &op);
+        pipelines[(size_t)Gpu_op::COMPUTE] =
+          build_pipeline(shaders::compute_spv, sizeof(shaders::compute_spv), nullptr);
     }
+
+    // 'op': value of the constant OP of the shader, if it has one.
+    VkPipeline build_pipeline(const unsigned char* const code, const size_t size, const Gpu_op* const op) const
+    {
+        VkShaderModuleCreateInfo module_info{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        module_info.codeSize = size;
+        module_info.pCode = (const uint32_t*)code;
+        VkShaderModule module;
+        check(vkCreateShaderModule(device, &module_info, nullptr, &module), "vkCreateShaderModule()");
+        const uint32_t constant = op ? (uint32_t)*op : 0;
+        const VkSpecializationMapEntry entry{ 0, 0, sizeof(constant) };
+        const VkSpecializationInfo constants{ 1, &entry, sizeof(constant), &constant };
+        VkComputePipelineCreateInfo info{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        info.stage.module = module;
+        info.stage.pName = "main";
+        info.stage.pSpecializationInfo = op ? &constants : nullptr;
+        info.layout = pipeline_layout;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+        vkDestroyShaderModule(device, module, nullptr);
+        check(r, "vkCreateComputePipelines()");
+        return pipeline;
+    }
+
+    bool in_window(const Gpu_op op) const { return window && (op == Gpu_op::READ || op == Gpu_op::WRITE); }
 
     void record(const size_t slot, const Gpu_op op)
     {
@@ -403,9 +427,12 @@ struct Gpu::Impl
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &barrier, 0, nullptr, 0, nullptr);
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[(size_t)op]);
+        const bool small = in_window(op);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, (small ? window_pipelines : pipelines)[(size_t)op]);
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
-        const Push push{ (uint32_t)(bytes / 16), iterations };
+        const Push push{ (uint32_t)((small ? window : bytes) / vec4_size),
+                         small ? steps : iterations,
+                         (uint32_t)(slot % parts * (bytes / vec4_size)) };
         vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, query);
         // Asahi's driver writes a time at the end of a block of commands: without this barrier, the launch would be in
@@ -462,7 +489,8 @@ struct Gpu::Impl
 
         Run r;
         r.seconds = done.back().start + done.back().seconds;
-        if (op != Gpu_op::COMPUTE) r.bytes = (double)bytes * (double)done.size();
+        const double touched = in_window(op) ? (double)groups * group_size * steps * vec4_size : (double)bytes;
+        if (op != Gpu_op::COMPUTE) r.bytes = touched * (double)done.size();
         r.passes.push_back(std::move(done));
         return r;
     }
@@ -474,7 +502,7 @@ Gpu::Gpu(const Gpu_info& info, const Gpu_options& options)
     impl->open(info);
     impl->allocate(options);
     impl->build_pipelines();
-    impl->execute(Gpu_op::WRITE, 1, 0.); // the memory now exists, with data that does not compress
+    impl->execute(Gpu_op::WRITE, impl->parts, 0.); // the memory now exists, with data that does not compress
 
     // Launches that wait in a queue follow each other closely, at least sometimes: other programs may use the GPU
     // between two of them. If a duration never comes near the time from one start to the next, the durations are wrong,
@@ -508,6 +536,24 @@ Gpu::run_for(const Gpu_op op, const double seconds)
 }
 
 void
+Gpu::set_window(const size_t window, const size_t laps)
+{
+    const size_t block = group_size * vec4_size; // what a group touches at a time
+    const size_t rounded = (window + block - 1) / block * block;
+    if (rounded > all_bytes()) throw std::invalid_argument("Gpu::set_window: larger than the memory");
+    if (window && !laps) throw std::invalid_argument("Gpu::set_window: 0 laps");
+    const double per_thread = (double)rounded * (double)laps / ((double)impl->groups * (double)block);
+    impl->window = rounded;
+    impl->steps = 4 * (uint32_t)std::clamp(std::ceil(per_thread / 4.), 1., 1e8); // the shader reads four at a time
+}
+
+size_t
+Gpu::window() const
+{
+    return impl->window;
+}
+
+void
 Gpu::set_compute_iterations(const uint32_t n)
 {
     impl->iterations = std::max(1u, n);
@@ -526,7 +572,7 @@ Gpu::verify()
     void* mapped = nullptr;
     check(vkMapMemory(impl->device, impl->memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
     const float* const data = (const float*)mapped;
-    const size_t n = impl->bytes / 16, half = n / 2;
+    const size_t n = impl->bytes / 16, half = n / 2, parts = impl->parts;
     // the same formula as in shaders/load.comp; a prime step visits every group and every thread of a group
     const auto expected = [](const size_t i) { return (float)i * 1.0001f + 1.f; };
     std::string wrong;
@@ -541,13 +587,28 @@ Gpu::verify()
                         std::to_string(want) + " at index " + std::to_string(to + i);
         }
     };
-    impl->execute(Gpu_op::WRITE, 1, 0.);
-    compare("write", 0, 0, n);
-    impl->execute(Gpu_op::READ, 1, 0.);
-    compare("read", 0, 0, n); // must leave the memory as it was
-    impl->execute(Gpu_op::COPY, 1, 0.);
-    compare("copy", half, 0, half);
-    impl->execute(Gpu_op::WRITE, 1, 0.);
+    const size_t window = impl->window;
+    const uint32_t steps = impl->steps;
+    impl->window = 0;
+    impl->execute(Gpu_op::WRITE, parts, 0.);
+    compare("write", 0, 0, n * parts);
+    impl->execute(Gpu_op::READ, parts, 0.);
+    compare("read", 0, 0, n * parts); // must leave the memory as it was
+    impl->execute(Gpu_op::COPY, parts, 0.);
+    for (size_t p = 0; p < parts; p++)
+        compare("copy", p * n + half, p * n, half);
+    if (window) // the copy has changed the second half: a window that reaches it must put the right values back
+    {
+        impl->window = window;
+        impl->steps = (uint32_t)((window / (group_size * vec4_size) + 3) / 4 * 4);
+        impl->execute(Gpu_op::WRITE, 1, 0.);
+        impl->execute(Gpu_op::READ, 1, 0.);
+        compare("write in a window", 0, 0, window / vec4_size);
+        impl->window = 0;
+    }
+    impl->execute(Gpu_op::WRITE, parts, 0.);
+    impl->window = window;
+    impl->steps = steps;
     vkUnmapMemory(impl->device, impl->memory);
     if (!wrong.empty()) throw std::runtime_error(wrong);
     return true;
@@ -563,6 +624,12 @@ size_t
 Gpu::bytes() const
 {
     return impl->bytes;
+}
+
+size_t
+Gpu::all_bytes() const
+{
+    return impl->bytes * impl->parts;
 }
 
 const Gpu_memory_type&

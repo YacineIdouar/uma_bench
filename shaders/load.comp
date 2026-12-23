@@ -1,7 +1,7 @@
 #version 450
 
-// Memory load: goes once over the buffer, in a grid-stride loop. The number of work groups sets how many threads are
-// resident on the GPU, hence the bandwidth, without changing the bytes that are moved.
+// Memory load: goes once over a part of the buffer, in a grid-stride loop. The number of work groups sets how many threads
+// are resident on the GPU, hence the bandwidth, without changing the bytes that are moved.
 
 layout(local_size_x = 64) in;
 
@@ -14,8 +14,9 @@ layout(std430, set = 0, binding = 0) buffer Data
 
 layout(push_constant) uniform Push
 {
-    uint n; // vec4 in the buffer
+    uint n; // vec4 in the part
     uint iterations;
+    uint base; // where the part starts, in vec4
 }
 pc;
 
@@ -23,11 +24,12 @@ void
 main()
 {
     const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
-    const uint first = gl_GlobalInvocationID.x;
+    const uint first = pc.base + gl_GlobalInvocationID.x;
+    const uint end = pc.base + pc.n;
     if (OP == 0)
     {
         vec4 sum = vec4(0.);
-        for (uint i = first; i < pc.n; i += stride)
+        for (uint i = first; i < end; i += stride)
             sum += data[i];
         // never true (the data is positive), but the compiler cannot know: it has to keep the reads
         if (sum.x < 0.) data[first] = sum;
@@ -35,13 +37,13 @@ main()
     else if (OP == 1)
     {
         // no two values are alike, so that a GPU that compresses its memory gains nothing
-        for (uint i = first; i < pc.n; i += stride)
+        for (uint i = first; i < end; i += stride)
             data[i] = vec4(i, i ^ 0x5a5a5u, i * 3u, i + 7u) * 1.0001 + 1.;
     }
     else
     {
         const uint half_n = pc.n / 2;
-        for (uint i = first; i < half_n; i += stride)
+        for (uint i = first; i < pc.base + half_n; i += stride)
             data[half_n + i] = data[i];
     }
 }

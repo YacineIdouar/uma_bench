@@ -46,7 +46,7 @@ struct Core_kind
 
 struct Cache
 {
-    size_t bytes = 0;
+    size_t bytes = 0;      // 0: not declared, as on some Arm boards
     std::vector<int> cpus; // the CPUs that share it, Linux numbers
 };
 
@@ -88,6 +88,7 @@ class UMA_BENCH_EXPORT Topology
 
     const std::vector<Cpu>& cpus() const { return cpus_; } // sorted by Linux number
     const std::vector<Core_kind>& kinds() const { return kinds_; } // the fastest first
+    const std::vector<Cache>& l1() const { return l1_; } // data only
     const std::vector<Cache>& l2() const { return l2_; }
     const std::vector<Cache>& l3() const { return l3_; }
     const std::vector<Gpu_node>& gpus() const { return gpus_; } // only the PCI ones: not those of most Arm chips
@@ -109,7 +110,7 @@ class UMA_BENCH_EXPORT Topology
 
     std::vector<Cpu> cpus_;
     std::vector<Core_kind> kinds_;
-    std::vector<Cache> l2_, l3_;
+    std::vector<Cache> l1_, l2_, l3_;
     std::vector<Gpu_node> gpus_;
     std::string cpu_model_;
     std::string xml_;
