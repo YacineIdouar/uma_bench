@@ -683,13 +683,13 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 
 | Command | What it runs | Time |
 |---|---|---|
-| `./run.sh` | Builds if needed, then B0 to B3 | 7 min |
+| `./run.sh` | Builds if needed, then B0 to B3, on every kind of GPU memory | 10 to 12 min |
 | `build/uma-bench inventory` | `save_inventory()`, `verify()`, then B0 | 5 s |
 | `build/uma-bench counters` | `measure_background()`, then B1 | 1 min |
 | `build/uma-bench settle` | `measure_background()`, then B2 | 3 min |
 | `build/uma-bench bandwidth` | `measure_background()`, then B3 | 1 min |
 | `build/uma-bench caches` | `measure_background()`, then the caches of B3 | 2 min |
-| `build/uma-bench memory` | `measure_background()`, then `measure_gpu_memories()`. Not in `run.sh` | 1 min for each kind of memory |
+| `build/uma-bench memory` | `measure_background()`, then `measure_gpu_memories()` | 1 min for each kind of memory |
 | `scripts/memories.py results/<machine>` | The kinds of memory side by side: `memories.svg` and `memories.md`. `--pdf` for a paper | |
 | `scripts/report.py results/<machine>` | Tables in `report.md`, and figures in SVG. `--pdf`: also in PDF, for LaTeX | |
 | `scripts/snapshot.py results/<machine>` | `NAME_architecture.svg`, where `NAME` is a short name such as `M1u` or `AI370`: (a) caches and memory with the bandwidth of each level, (b) how the CPU and the GPU share the DRAM. The caption is in the `.txt` file. If the latencies of all the cores were measured (`uma-bench caches --latency`), `NAME_latency.svg` too: the same machine, with the latencies only (`--latency`: this one alone). `--pdf`: also in PDF, for LaTeX | |

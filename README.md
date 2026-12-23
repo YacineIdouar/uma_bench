@@ -70,7 +70,7 @@ git submodule update --init                  # once after cloning, and after pul
 cmake -B build && cmake --build build -j     # another compiler: cmake -B build -DCMAKE_CXX_COMPILER=clang++
 ctest --test-dir build
 
-./run.sh                                     # builds if needed, then runs B0 to B3 (7 min)
+./run.sh                                     # builds if needed, then runs B0 to B3 (10 to 12 min)
 ./run.sh --build build-clang --cxx clang++   # the same, with another build folder and another compiler
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # M1u_architecture.svg for example: caches, memory, bandwidths. Its caption in .txt
@@ -80,7 +80,7 @@ scripts/snapshot.py results/<machine>        # M1u_architecture.svg for example:
 build/uma-bench caches --latency             # needed for M1u_latency.svg, unless the machine declares no cache size
 
 build/uma-bench caches                       # one benchmark alone, here the caches: adds its files to results/<machine>
-build/uma-bench memory                       # compares the kinds of GPU memory (cached by the CPU or not...). Not in run.sh
+build/uma-bench memory                       # the one that compares the kinds of GPU memory (cached by the CPU or not...)
 scripts/memories.py results/<machine>        # its figure, memories.svg, and its tables, memories.md. --pdf: a PDF too
 ```
 

@@ -27,8 +27,8 @@ Commands
   caches      B3: read and write bandwidth of each cache level of the CPU and of the GPU; the sizes that nothing declares
               are found with the latency (2 min)
   memory      B3: the same measures of the GPU on each kind of memory that its driver has (cached by the CPU or not...), to
-              compare them (1 min for each kind; not in 'all')
-  all         the first five
+              compare them (1 min for each kind: an integrated GPU often has 3 or 4)
+  all         the six of them
 
 Options
   --out DIR     where to write the results (default: results/<machine>)
@@ -428,7 +428,10 @@ main(int argc, char** argv)
         if (all || o.command == "settle") s.settle();
         if (all || o.command == "bandwidth") s.bandwidth();
         if (all || o.command == "caches") s.caches();
-        if (o.command == "memory") s.memory();
+        if (all && !s.chosen)
+            std::printf("\nMemories skipped: no GPU to test\n");
+        else if (all || o.command == "memory")
+            s.memory();
         std::printf("\nresults in %s\n", s.dir.c_str());
     }
     catch (const std::invalid_argument& e)
