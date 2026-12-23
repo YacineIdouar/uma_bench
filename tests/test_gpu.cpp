@@ -6,9 +6,17 @@
 
 using namespace uma_bench;
 
+// Says what comes next: when a driver crashes, the last line tells where.
+static void
+step(const char* const what)
+{
+    std::fprintf(stderr, "%s\n", what);
+}
+
 int
 main()
 {
+    step("list of the GPUs");
     const Gpu_info* chosen = nullptr;
     const auto gpus = list_gpus();
     for (const auto& g : gpus)
@@ -25,6 +33,7 @@ main()
 
     for (const unsigned groups : { 1u, 37u, 1024u }) // 37: the last turn of the loop is not complete
     {
+        step("loads on a small memory");
         Gpu_options small;
         small.bytes = 8u << 20;
         small.groups = groups;
@@ -37,6 +46,7 @@ main()
         small.bytes = 1u << 20;
         small.parts = 2;
         Gpu gpu(*chosen, small);
+        step("windows (window.comp)");
         CHECK(gpu.bytes() == small.bytes && gpu.all_bytes() == 2 * small.bytes);
         for (const size_t window : { (size_t)1024, (size_t)100000, gpu.all_bytes() }) // 100000: rounded up to 98 KiB
         {
@@ -52,6 +62,7 @@ main()
         gpu.set_window(0, 0);
         CHECK(gpu.run(Gpu_op::READ, 2).bytes == 2. * (double)gpu.bytes());
     }
+    step("loads on the default memory");
     Gpu gpu(*chosen);
     for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
     {
@@ -64,6 +75,7 @@ main()
         CHECK(r.bytes_per_second() > 1e8 && r.bytes_per_second() < 1e13);
     }
     CHECK(gpu.run(Gpu_op::COPY, 1).passes[0].size() == 1);
+    step("compute");
     gpu.set_compute_iterations(2000);
     gpu.run_for(Gpu_op::COMPUTE, 0.1);
     const double once = gpu.run(Gpu_op::COMPUTE, 20).seconds;

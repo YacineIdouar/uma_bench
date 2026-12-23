@@ -381,10 +381,16 @@ struct Gpu::Impl
 
         for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
             pipelines[(size_t)op] = build_pipeline(shaders::load_spv, sizeof(shaders::load_spv), &op);
-        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE })
-            window_pipelines[(size_t)op] = build_pipeline(shaders::window_spv, sizeof(shaders::window_spv), &op);
         pipelines[(size_t)Gpu_op::COMPUTE] =
           build_pipeline(shaders::compute_spv, sizeof(shaders::compute_spv), nullptr);
+    }
+
+    // Apart, for the first window only: if a driver fails on this shader, the other loads still work.
+    void build_window_pipelines()
+    {
+        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE })
+            if (!window_pipelines[(size_t)op])
+                window_pipelines[(size_t)op] = build_pipeline(shaders::window_spv, sizeof(shaders::window_spv), &op);
     }
 
     // 'op': value of the constant OP of the shader, if it has one.
@@ -542,6 +548,7 @@ Gpu::set_window(const size_t window, const size_t laps)
     const size_t rounded = (window + block - 1) / block * block;
     if (rounded > all_bytes()) throw std::invalid_argument("Gpu::set_window: larger than the memory");
     if (window && !laps) throw std::invalid_argument("Gpu::set_window: 0 laps");
+    if (window) impl->build_window_pipelines();
     const double per_thread = (double)rounded * (double)laps / ((double)impl->groups * (double)block);
     impl->window = rounded;
     impl->steps = 4 * (uint32_t)std::clamp(std::ceil(per_thread / 4.), 1., 1e8); // the shader reads four at a time

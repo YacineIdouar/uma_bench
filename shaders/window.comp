@@ -28,12 +28,21 @@ next(const uint i)
     return i + 64 < pc.n ? i + 64 : i + 64 - pc.n;
 }
 
+// The high 32 bits of a * b. umulExtended() does it too, but it may be what crashes the driver of the Mali-G720 (not
+// confirmed): no other shader here has this instruction.
+uint
+high_product(const uint a, const uint b)
+{
+    const uint a_low = a & 0xffffu, a_high = a >> 16, b_low = b & 0xffffu, b_high = b >> 16;
+    const uint middle = a_high * b_low + ((a_low * b_low) >> 16);
+    return a_high * b_high + (middle >> 16) + ((a_low * b_high + (middle & 0xffffu)) >> 16);
+}
+
 void
 main()
 {
     // multiples of the golden ratio, as fractions of 2^32: well spread, whatever the number of groups
-    uint start, low;
-    umulExtended(gl_WorkGroupID.x * 2654435769u, pc.n / 64, start, low);
+    const uint start = high_product(gl_WorkGroupID.x * 2654435769u, pc.n / 64);
     uint i = start * 64 + gl_LocalInvocationID.x;
     if (OP == 0)
     {
