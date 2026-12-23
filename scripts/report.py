@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Turns the results of uma-bench into tables and figures.
 
-usage: report.py results/<machine>
+usage: report.py results/<machine> [--pdf]
 
-Writes report.md, and PNG figures if matplotlib is there, in the same folder. Benchmarks that were not run are left out.
+Writes report.md, and SVG figures if matplotlib is there, in the same folder. With --pdf, each figure is also written as a
+PDF, for LaTeX. Benchmarks that were not run are left out.
 """
 import csv
 import json
@@ -15,9 +16,11 @@ import sys
 SURFACE, INK, MUTED, RULE, GRID = "#ffffff", "#1a1a1a", "#6e6e6e", "#6e6e6e", "#dedede"
 CPU, GPU = "#0071c5", "#76b900"
 GPU_LINE = "#578a00"  # the same green, darker: thin lines on white
-BLUES = ["#f4f9fd", "#b9d9f0", "#5fa8dc", "#0071c5", "#003d6b"]
-KINDS = {"LPE": "LP E-cores", "all": "all the cores"}
-SYSTEM_CACHES = {"M1 Ultra": 96 * 2**20}  # published sizes: used instead of the estimate, if the curves show a step near it
+# a time, from short to long: always darker, also in black and white; neither the blue of the CPU nor the green of the GPU
+HEAT = ["#fff8dc", "#fee6a0", "#fdc967", "#fb9f3f", "#ee6c2b", "#cf3a26", "#9c1a2e", "#5e0f2e"]
+KINDS = {"all": "all the cores"}  # the others: P-cores, E-cores, LPE-cores...
+SYSTEM_CACHES = {"M1 Ultra": 96 * 2**20, "Ultra 7 256V": 8 * 2**20}  # published sizes: used instead of the estimate
+PEAKS = {"BC-250": 448e9}  # bytes per second. Published too, for the memories whose speed the firmware does not declare
 OWN_CACHE = 2.5  # times. A system cache is little faster than the DRAM: after a larger fall, it was a cache of the device itself
 
 
@@ -27,6 +30,13 @@ def rows(folder, name):
         return []
     with open(path, newline="") as f:
         return [{k: number(v) for k, v in r.items()} for r in csv.DictReader(f)]
+
+
+def dram_peak(machine):
+    """In bytes per second, and True if it comes from PEAKS. None if nothing gives it."""
+    declared = machine["dram_peak_bytes_per_s"]
+    published = next((peak for name, peak in PEAKS.items() if name in machine["cpu_model"]), None)
+    return declared or published, bool(published and not declared)
 
 
 def number(text):
@@ -77,8 +87,10 @@ def cache_results(folder, machine):
       And a single type of cores is not enough: a system cache is behind all of them;
     - found in the latency, the last one of cores for which the firmware lists no L3 is the L3 of the others if it is as
       large (the E-cores of the CIX P1, which have no L2).
+    - found in the latency of a GPU, a level with the bandwidth of the next one and almost its latency is a part of it.
     What remains there may be a system cache. There is only one in a machine: if the sizes do not agree, the clearest
-    fall is kept. Each line of cache_possible.csv gets a "verdict".
+    fall is kept. If its size is published (SYSTEM_CACHES), it is this one, and only a step near this size can be its end:
+    without such a step, it was not measured, and has no "device". Each line of cache_possible.csv gets a "verdict".
     """
     levels, steps = grouped(rows(folder, "cache_levels.csv"), "device"), rows(folder, "cache_possible.csv")
     kinds = {k["name"]: set(k["cpus"]) for k in machine["core_kinds"]}
@@ -91,6 +103,15 @@ def cache_results(folder, machine):
         return {**step, "level": name, "size": "found", "threads": threads, "window_bytes": window, "whole": step["bytes"],
                 "bytes": window}
 
+    ns = {(c["device"], c["bytes"]): c["ns"] for c in rows(folder, "cache_latency_levels.csv")}
+    mine = levels.get("gpu", [])
+    for level, after in list(zip(mine, mine[1:])):
+        same = all(level[f"{op}_bytes_per_s"] < 1.1 * after[f"{op}_bytes_per_s"] for op in ("read", "write"))
+        times = [ns.get(("gpu", c["bytes"])) if c["size"] == "latency" else None for c in (level, after)]
+        if same and all(times) and times[1] < 1.5 * times[0]:
+            mine.remove(level)
+    for i, level in enumerate(mine):
+        level["level"] = f"L{i + 1}"
     for device, mine in levels.items():
         cpus = kinds.get(device.split()[-1].split(":")[0], set())
         if mine[-1]["size"] == "latency":
@@ -119,15 +140,19 @@ def cache_results(folder, machine):
                  0.5 <= s["bytes"] / step["bytes"] <= 2]
         if step.get("size") == "latency" and step["device"] != "gpu" and not alike and "verdict" not in step:
             step["verdict"] = "not kept: only this type of cores sees it"
+    size = next((size for name, size in SYSTEM_CACHES.items() if name in machine["cpu_model"]), None)
+    for step in steps:
+        if size and "verdict" not in step and not 0.5 <= step["bytes"] / size <= 2:
+            step["verdict"] = f"not the system cache: it has {size_text(size)} in the specifications"
     others = [s for s in steps if "verdict" not in s]
     best = max(others, key=fall, default=None)
     for step in others:
         same = 0.5 <= step["bytes"] / best["bytes"] <= 2
         step["verdict"] = "**system cache (SLC)**" if same else "not kept: another size than the clearest one"
     system = best and as_level(best, "SLC")
-    size = next((size for name, size in SYSTEM_CACHES.items() if name in machine["cpu_model"]), None)
-    if system and size and 0.5 <= system["whole"] / size <= 2:
-        system.update(size="published", whole=size, window_bytes=size / max(1, system["threads"]))
+    if size:
+        system = {**(system or {"device": None, "level": "SLC", "threads": 0}), "size": "published", "whole": size}
+        system["window_bytes"] = size / max(1, system["threads"])
         for step in steps:
             step["verdict"] = step["verdict"].replace("(SLC)**", f"(SLC)**, {size_text(size)} in the specifications")
     return [level for mine in levels.values() for level in mine], steps, system
@@ -177,16 +202,30 @@ def device_name(device, only_kind=False):  # "cpu P:0" -> "P-cores", "cpu P:1" -
     return name if count == "0" else f"{count} {name[:-1] if count == '1' else name}"
 
 
+def contrast(a, b):
+    """Between two colors, from 1 (the same) to 21 (black on white), as the W3C defines it."""
+    from matplotlib.colors import to_rgb
+
+    def light(color):
+        parts = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in to_rgb(color)]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2] + 0.05
+
+    return max(light(a), light(b)) / min(light(a), light(b))
+
+
 def save(plt, fig, path):
-    fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.04)
+    for end in (".svg", ".pdf") if "--pdf" in sys.argv else (".svg",):
+        fig.savefig(path.with_suffix(end), bbox_inches="tight", pad_inches=0.04)
     plt.close(fig)
 
 
 # ------------------------------------------------------------------------------------------------------------- figures
 def neighbours_figure(plt, folder, pairs, machine):
-    """Half of a matrix, as the other half is the same. The threads of a core are next to each other."""
+    """The whole matrix. Each pair is measured once, so its two halves are the same. The threads of a core are next to each
+    other."""
     from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.transforms import offset_copy
+    from numpy.ma import masked_invalid
 
     kinds = machine["core_kinds"]
     groups = [[cpu for core in machine["cores"] for cpu in core if cpu in k["cpus"]] for k in kinds]
@@ -194,18 +233,22 @@ def neighbours_figure(plt, folder, pairs, machine):
     at, n = {c: i for i, c in enumerate(order)}, len(order)
     grid = [[float("nan")] * n for _ in order]
     for p in pairs:
-        a, b = sorted((at[int(p["cpu_a"])], at[int(p["cpu_b"])]))
-        grid[b][a] = p["ns"]
+        a, b = at[int(p["cpu_a"])], at[int(p["cpu_b"])]
+        grid[a][b] = grid[b][a] = p["ns"]
     top = max(p["ns"] for p in pairs)
     side = min(5.6, 0.235 * n + 0.2)
     fig, ax = plt.subplots(figsize=(side, side))
-    image = ax.imshow(grid, cmap=LinearSegmentedColormap.from_list("blues", BLUES), vmin=0, vmax=top)
+    edges = [i - 0.5 for i in range(n + 1)]
+    # shapes, and not an image; each one has an edge of its color: without it, many viewers show white lines between them
+    image = ax.pcolormesh(edges, edges, masked_invalid(grid), cmap=LinearSegmentedColormap.from_list("heat", HEAT), vmin=0,
+                          vmax=top, edgecolors="face", linewidth=0.2)
+    ax.set_aspect("equal")
     if n <= 32:
         for y, line in enumerate(grid):
             for x, ns in enumerate(line):
                 if ns == ns:
                     ax.text(x, y, f"{ns:.0f}", ha="center", va="center", fontsize=min(6, 130 / n),
-                            color=INK if ns < 0.6 * top else SURFACE)
+                            color=max((INK, SURFACE), key=lambda ink: contrast(ink, image.cmap(image.norm(ns)))))
     ax.set_xticks(range(n), order, fontsize=6)
     ax.set_yticks(range(n), order, fontsize=6)
     ax.tick_params(length=0, pad=2)
@@ -228,15 +271,17 @@ def neighbours_figure(plt, folder, pairs, machine):
         ax.annotate(name, (0, middle), xycoords=left, xytext=(-2, 0), textcoords="offset points", ha="right", va="center",
                     rotation=90, fontsize=7.5)
         if start:
-            ax.plot([-0.5, start - 0.5], [start - 0.5] * 2, color=INK, lw=0.6)
-            ax.plot([start - 0.5] * 2, [start - 0.5, n - 0.5], color=INK, lw=0.6)
+            ax.plot([-0.5, n - 0.5], [start - 0.5] * 2, color=INK, lw=0.6)
+            ax.plot([start - 0.5] * 2, [-0.5, n - 0.5], color=INK, lw=0.6)
         start = end
     ax.set_xlim(-0.5, n - 0.5)
     ax.set_ylim(n - 0.5, -0.5)
-    bar = fig.colorbar(image, cax=ax.inset_axes([0.56, 0.9, 0.4, 0.022]), orientation="horizontal")
+    inch = 1 / (0.77 * side)  # in the unit of the axes
+    bar = fig.colorbar(image, cax=ax.inset_axes([1 + 0.1 * inch, 0, 0.08 * inch, 1]))
     bar.outline.set_visible(False)
-    bar.set_label("ns", labelpad=1)
-    save(plt, fig, folder / "neighbours.png")
+    bar.solids.set(edgecolor="face", linewidth=0.2, rasterized=False)
+    bar.ax.set_title("ns", pad=4)
+    save(plt, fig, folder / "neighbours.svg")
 
 
 def curves_figure(plt, folder, curves):
@@ -274,7 +319,7 @@ def curves_figure(plt, folder, curves):
         line[0].set_ylabel(kernel)
     fig.supxlabel("time since the start (ms)", fontsize=8, y=0.02)
     fig.tight_layout(pad=0.3, w_pad=0.7, h_pad=0.7)
-    save(plt, fig, folder / "settle_curves.png")
+    save(plt, fig, folder / "settle_curves.svg")
 
 
 def drift_figure(plt, folder, drift):
@@ -302,7 +347,7 @@ def drift_figure(plt, folder, drift):
     fig.align_ylabels()
     axes[-1][0].set_xlabel("time (s)")
     fig.tight_layout(pad=0.3, h_pad=0.7)
-    save(plt, fig, folder / "settle_drift.png")
+    save(plt, fig, folder / "settle_drift.svg")
 
 
 def size_text(count):
@@ -349,7 +394,7 @@ def caches_figure(plt, folder, curves, levels):
     ax.set_ylim(top=max(p["read_bytes_per_s"] for p in curves) / 1e9 * 1.6)
     fig.supxlabel("memory that each core, or the whole GPU, goes around", fontsize=8, y=0.02)
     fig.tight_layout(pad=0.3, w_pad=0.7)
-    save(plt, fig, folder / "cache_curves.png")
+    save(plt, fig, folder / "cache_curves.svg")
 
 
 def latency_figure(plt, folder, points, levels):
@@ -384,19 +429,21 @@ def latency_figure(plt, folder, points, levels):
         ax = axes[0][0]
         ax.plot([], [], color=INK, lw=1.2, label="one core")
         ax.plot([], [], color=INK, lw=1.2, ls=(0, (3, 1.6)), label="all of them")
-        ax.legend(loc="upper left", frameon=False, fontsize=7, handlelength=2.2, borderaxespad=0.1, labelspacing=0.2)
+        ax.legend(loc="upper left", frameon=False, fontsize=6.5, handlelength=1.6, handletextpad=0.5, borderaxespad=0,
+                  labelspacing=0.2)
     axes[0][0].set_ylabel("ns per read")
     axes[0][0].set_ylim(bottom=min(p["ns"] for p in points) / 5)  # room for the names under the curves
     fig.supxlabel("memory where each core, or the GPU, reads at random", fontsize=8, y=0.02)
     fig.tight_layout(pad=0.3, w_pad=0.7)
-    save(plt, fig, folder / "cache_latency.png")
+    save(plt, fig, folder / "cache_latency.svg")
 
 
 # -------------------------------------------------------------------------------------------------------------- tables
 def main():
-    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+    args = [a for a in sys.argv[1:] if a != "--pdf"]
+    if len(args) != 1 or args[0].startswith("-"):
         sys.exit(__doc__.strip())
-    folder = pathlib.Path(sys.argv[1])
+    folder = pathlib.Path(args[0])
     if not (folder / "machine.json").exists():
         sys.exit(f"{folder}/machine.json is missing: run 'uma-bench inventory' first")
     machine = json.loads((folder / "machine.json").read_text())
@@ -405,11 +452,13 @@ def main():
         print("matplotlib is not installed: no figures", file=sys.stderr)
     out = [f"# {machine['cpu_model']}", ""]
 
-    peak = machine["dram_peak_bytes_per_s"]
-    lines = [[f"{k['name']}-cores", f"CPUs {', '.join(map(str, k['cpus']))}, at most {k['max_mhz']:.0f} MHz"]
+    peak, published = dram_peak(machine)
+    lines = [[f"{k['name']}-cores", f"CPUs {', '.join(map(str, k['cpus']))}, " +
+              (f"at most {k['max_mhz']:.0f} MHz" if k["max_mhz"] else "clock not declared")]
              for k in machine["core_kinds"]]
     lines += [["L3", f"{c['bytes'] / 2**20:.0f} MB for CPUs {', '.join(map(str, c['cpus']))}"] for c in machine["l3"]]
-    lines += [["DRAM", f"{len(machine['memory_modules'])} modules, {peak / 1e9:.1f} GB/s at most" if peak
+    lines += [["DRAM", f"{len(machine['memory_modules'])} modules, {peak / 1e9:.1f} GB/s at most" +
+               (" (published, not declared by the firmware)" if published else "") if peak
                else "speed not declared"]]
     lines += [["GPU", f"{g['name']} ({g['render_node'] or 'no render node'})"] for g in machine["gpus"]]
     missing = [name for name, status in machine["counters"].items() if status != "ok"]
@@ -438,8 +487,9 @@ def main():
                       for (k, s), v in groups.items()])
         if plt:
             neighbours_figure(plt, folder, pairs, machine)
-            out += ["![Cache line latency](neighbours.png)", "",
-                    "*Time for a cache line to go from one CPU to another. The brackets are the types of cores.*", ""]
+            out += ["![Cache line latency](neighbours.svg)", "",
+                    "*Time for a cache line to go from one CPU to another. Each pair is measured once, so the two halves are the "
+                    "same. The brackets are the types of cores.*", ""]
 
     checks = rows(folder, "counters.csv")
     if checks:
@@ -458,7 +508,7 @@ def main():
         out += ["## B2: when are the clocks steady?", ""] + background(folder, "settle")
         if plt:
             curves_figure(plt, folder, curves)
-            out += ["![Warm-up](settle_curves.png)", "",
+            out += ["![Warm-up](settle_curves.svg)", "",
                     "*Duration of each pass after 0.5 s of sleep, compared with a steady one: every pass (dots) and their "
                     "median over 10 ms (line).*", ""]
         out += table(["Load", "Steady pass", "First pass", "Steady after"],
@@ -482,7 +532,7 @@ def main():
         if drift:
             if plt:
                 drift_figure(plt, folder, drift)
-                out += ["![Long run](settle_drift.png)", "", "*All the cores and the GPU copy memory together.*", ""]
+                out += ["![Long run](settle_drift.svg)", "", "*All the cores and the GPU copy memory together.*", ""]
             part = max(1, len(drift) // 3)
 
             def change(column):
@@ -538,11 +588,11 @@ def main():
                        f"{c['threads']:.0f}" if c["threads"] else "", f"{c['window_bytes'] / 1024:.0f} KB",
                        f"{c['read_bytes_per_s'] / 1e9:.0f}", f"{c['write_bytes_per_s'] / 1e9:.0f}"] for c in levels])
         if plt:
-            caches_figure(plt, folder, curves, levels + ([system] if system else []))
-            out += ["![Bandwidth of the caches](cache_curves.png)", "",
+            caches_figure(plt, folder, curves, levels + ([system] if system and system["device"] else []))
+            out += ["![Bandwidth of the caches](cache_curves.svg)", "",
                     "*Bandwidth of all the cores of a type, of one core, or of the GPU, on a small part of the memory: "
                     "it falls when this part no longer fits in a cache. Dots: the measures of the table" +
-                    (", and SLC: what may be a system cache.*" if system else ".*"), ""]
+                    (", and SLC: what may be a system cache.*" if system and system["device"] else ".*"), ""]
         if (folder / "cache_possible.csv").exists():
             out += ["The curves have one more step. No firmware declares a system cache (SLC), which the CPU and the GPU share in "
                     "front of the DRAM: it can only be guessed from there, and other causes are possible." if steps else
@@ -555,6 +605,11 @@ def main():
                                for op in ("read", "write")] + [c["verdict"]] for c in steps])
 
     points, found = rows(folder, "cache_latency.csv"), rows(folder, "cache_latency_levels.csv")
+    names = {(c["device"].split(":")[0], c["bytes"]): c["level"] for c in levels if c["size"] == "latency"}
+    gpu = {size for device, size in names if device == "gpu"}  # without those that are a part of the next one
+    found = [c for c in found if c["device"] != "gpu" or not gpu or not c["bytes"] or c["bytes"] in gpu]
+    for c in found:  # the same names as above
+        c["level"] = names.get((c["device"], c["bytes"]), c["level"])
     if points:
         out += ["## Where do the caches end?", "",
                 "Time of a random read that depends on the previous one. It jumps at the end of each cache, even where the bandwidth "
@@ -566,7 +621,7 @@ def main():
                        f"{c['ns']:.1f} ns"] for c in found])
         if plt:
             latency_figure(plt, folder, points, found)
-            out += ["![Latency of the caches](cache_latency.png)", "",
+            out += ["![Latency of the caches](cache_latency.svg)", "",
                     "*Time of a random read, in a growing part of the memory. Dots: the end of each cache.*", ""]
 
     (folder / "report.md").write_text("\n".join(out))

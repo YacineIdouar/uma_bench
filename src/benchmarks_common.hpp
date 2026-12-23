@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include "uma_bench/benchmarks.hpp"
 #include "uma_bench/run.hpp"
 #include "uma_bench/topology.hpp"
 
@@ -75,4 +76,15 @@ beyond_caches(const Topology& topology, const size_t times, const std::vector<in
     const size_t dram = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
     return std::min(cache * times, dram / 4);
 }
+
+// One round of a benchmark, for the one that compares the memories of the GPU: the same measures.
+Bandwidth
+one_bandwidth_round(const Topology& topology, Gpu* gpu, const Bandwidth_options& o, const Progress& say);
+
+// 'fine': bytes from which the steps are finer. 'last': bytes of the largest window.
+std::vector<Cache_bandwidth::Point>
+one_gpu_cache_round(Gpu& gpu, double seconds, size_t fine, size_t last);
+
+std::vector<Cache_latency::Point>
+one_gpu_latency_round(Gpu& gpu, size_t largest);
 }

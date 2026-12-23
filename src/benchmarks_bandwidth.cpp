@@ -12,9 +12,10 @@ namespace uma_bench
 namespace
 {
 constexpr double warm_up = 0.3; // seconds, not counted: B2 finds copies steady well before that
+}
 
 Bandwidth
-one_round(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, const Progress& say)
+one_bandwidth_round(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, const Progress& say)
 {
     const double duration = warm_up + o.seconds;
     Bandwidth result;
@@ -56,7 +57,6 @@ one_round(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, 
     }
     return result;
 }
-}
 
 Bandwidth
 measure_bandwidth(const Topology& topology, Gpu* const gpu, const Bandwidth_options& o, const Progress& progress)
@@ -66,7 +66,7 @@ measure_bandwidth(const Topology& topology, Gpu* const gpu, const Bandwidth_opti
     for (size_t i = 1; i <= o.rounds; i++)
     {
         const std::string round = "bandwidth, round " + std::to_string(i) + " of " + std::to_string(o.rounds) + ": ";
-        rounds.push_back(one_round(topology, gpu, o, [&](const std::string& text) { if (progress) progress(round + text); }));
+        rounds.push_back(one_bandwidth_round(topology, gpu, o, [&](const std::string& text) { if (progress) progress(round + text); }));
     }
 
     // the same measure in all the rounds

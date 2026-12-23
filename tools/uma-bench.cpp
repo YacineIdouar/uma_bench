@@ -26,7 +26,9 @@ Commands
   bandwidth   B3: read, write and copy bandwidth of the CPU and of the GPU, alone and together (1 min)
   caches      B3: read and write bandwidth of each cache level of the CPU and of the GPU; the sizes that nothing declares
               are found with the latency (2 min)
-  all         the five of them
+  memory      B3: the same measures of the GPU on each kind of memory that its driver has (cached by the CPU or not...), to
+              compare them (1 min for each kind; not in 'all')
+  all         the first five
 
 Options
   --out DIR     where to write the results (default: results/<machine>)
@@ -344,6 +346,59 @@ struct Session
               p.dram_write * 1e-9,
               100. * p.noise);
     }
+
+    void memory()
+    {
+        if (!chosen) throw std::invalid_argument("memory: a GPU is needed");
+        Memory_options o;
+        if (options.quick) o.rounds = 1;
+        const Settings before = conditions();
+        const Gpu_memories m = measure_gpu_memories(topology, *chosen, o, progress);
+        m.save(dir);
+        save_settings(dir, "memory_settings", before);
+
+        std::printf("\nKinds of memory for the GPU\n");
+        for (const auto& t : m.memories)
+            std::printf("  %2d  %s%s\n", t.index, t.name().c_str(), t.index == m.usual ? "  <- the other benchmarks" : "");
+        const auto line = [&](const char* const label, const auto& items, const auto& wanted, const auto& value, const double scale)
+        {
+            std::printf("  %-30s", label);
+            for (const auto& t : m.memories)
+            {
+                std::vector<double> values;
+                for (const auto& x : items)
+                    if (x.memory == t.index && wanted(x)) values.push_back(value(x) * scale);
+                std::printf(" %8.1f", values.empty() ? 0. : median(values));
+            }
+            std::printf("\n");
+        };
+        std::printf("\nMedian of the rounds\n  %-30s", "memory");
+        for (const auto& t : m.memories)
+            std::printf(" %8d", t.index);
+        std::printf("\n");
+        const std::string none = "none";
+        for (const auto& mix : m.rates)
+        {
+            if (&mix - m.rates.data() >= (long)(m.rates.size() / m.memories.size() / o.rounds)) break; // the first round has them all
+            const auto same = [&](const Gpu_memories::Rate& x) { return x.cpu_op == mix.cpu_op && x.gpu_op == mix.gpu_op; };
+            const std::string with_cpu = mix.cpu_op == none ? "" : ", CPU " + mix.cpu_op;
+            const std::string with_gpu = mix.gpu_op == none ? "" : ", GPU " + mix.gpu_op;
+            if (mix.gpu_op != none)
+                line(("GPU " + mix.gpu_op + with_cpu + ", GB/s").c_str(), m.rates, same,
+                     [](const auto& x) { return x.gpu_bytes_per_second; }, 1e-9);
+            if (mix.cpu_op != none)
+                line(("CPU " + mix.cpu_op + with_gpu + ", GB/s").c_str(), m.rates, same,
+                     [](const auto& x) { return x.cpu_bytes_per_second; }, 1e-9);
+        }
+        for (const size_t kb : { 16, 1024, 131072 })
+        {
+            const auto here = [&](const auto& x) { return x.window == kb << 10; };
+            const std::string size = kb < 1024 ? std::to_string(kb) + " KB" : std::to_string(kb >> 10) + " MB";
+            line(("GPU read in " + size + ", GB/s").c_str(), m.windows, here, [](const auto& x) { return x.read; }, 1e-9);
+            line(("GPU write in " + size + ", GB/s").c_str(), m.windows, here, [](const auto& x) { return x.write; }, 1e-9);
+            line(("GPU latency in " + size + ", ns").c_str(), m.latencies, here, [](const auto& x) { return x.ns; }, 1.);
+        }
+    }
 };
 }
 
@@ -361,7 +416,7 @@ main(int argc, char** argv)
         const Options o = parse(argc, argv);
         const bool all = o.command == "all";
         if (!all && o.command != "inventory" && o.command != "counters" && o.command != "settle" &&
-            o.command != "bandwidth" && o.command != "caches")
+            o.command != "bandwidth" && o.command != "caches" && o.command != "memory")
             throw std::invalid_argument("unknown command " + o.command);
         Session s(o);
         if (o.use_gpu && !s.chosen) std::cerr << "no integrated GPU found: CPU only\n";
@@ -373,6 +428,7 @@ main(int argc, char** argv)
         if (all || o.command == "settle") s.settle();
         if (all || o.command == "bandwidth") s.bandwidth();
         if (all || o.command == "caches") s.caches();
+        if (o.command == "memory") s.memory();
         std::printf("\nresults in %s\n", s.dir.c_str());
     }
     catch (const std::invalid_argument& e)

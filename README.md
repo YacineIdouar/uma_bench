@@ -73,9 +73,15 @@ ctest --test-dir build
 ./run.sh                                     # builds if needed, then runs B0 to B3 (7 min)
 ./run.sh --build build-clang --cxx clang++   # the same, with another build folder and another compiler
 scripts/report.py results/<machine>          # tables and figures in report.md
-scripts/snapshot.py results/<machine>        # M1u_architecture.svg/.png/.txt for example: caches, memory, bandwidths; caption
+scripts/snapshot.py results/<machine>        # M1u_architecture.svg for example: caches, memory, bandwidths. Its caption in .txt
+                                             # M1u_latency.svg: the same with the latencies, if they were all measured
+                                             # Both scripts take --pdf: also a PDF of each figure, for LaTeX
+
+build/uma-bench caches --latency             # needed for M1u_latency.svg, unless the machine declares no cache size
 
 build/uma-bench caches                       # one benchmark alone, here the caches: adds its files to results/<machine>
+build/uma-bench memory                       # compares the kinds of GPU memory (cached by the CPU or not...). Not in run.sh
+scripts/memories.py results/<machine>        # its figure, memories.svg, and its tables, memories.md. --pdf: a PDF too
 ```
 
 No root needed, but Linux must open the DRAM counters: `sysctl kernel.perf_event_paranoid` must give 0 or less.

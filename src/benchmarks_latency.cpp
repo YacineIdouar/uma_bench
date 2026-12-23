@@ -217,6 +217,16 @@ all_declared(const Topology& topology, const int cpu)
 }
 }
 
+std::vector<Cache_latency::Point>
+one_gpu_latency_round(Gpu& gpu, const size_t largest)
+{
+    std::vector<Cache_latency::Point> points;
+    gpu.run_for(Gpu_op::COPY, warm_up);
+    for (const size_t window : windows(std::min(largest, gpu.all_bytes())))
+        if (const auto seconds = gpu.latency(window)) points.push_back({ "gpu", window, *seconds * 1e9 });
+    return points;
+}
+
 void
 use_latency(Cache_bandwidth& result, const Cache_latency& latency, const Topology& topology)
 {
@@ -315,9 +325,8 @@ measure_cache_latency(const Topology& topology, Gpu* const gpu, const Latency_op
         }
         if (!gpu) continue;
         say("gpu");
-        gpu->run_for(Gpu_op::COPY, warm_up);
-        for (const size_t window : windows(std::min(o.largest, gpu->all_bytes())))
-            if (const auto seconds = gpu->latency(window)) rounds[r].push_back({ "gpu", window, *seconds * 1e9 });
+        const auto points = one_gpu_latency_round(*gpu, o.largest);
+        rounds[r].insert(rounds[r].end(), points.begin(), points.end());
     }
     Cache_latency result;
     result.points = rounds[0];

@@ -68,12 +68,34 @@ main()
         Gpu gpu(*chosen, small);
         step("latency (chase.comp)");
         const auto near = gpu.latency(16u << 10), far = gpu.latency(gpu.all_bytes());
-        CHECK(near.has_value() == (gpu.memory_type().host_visible && gpu.memory_type().host_coherent));
-        if (near && far) CHECK(*near > 1e-9 && *near < 1e-4 && *far > 1.2 * *near);
+        CHECK(near && far && *near > 1e-9 && *near < 1e-4 && *far > 1.2 * *near);
         CHECK_THROWS(gpu.latency(64));
         CHECK_THROWS(gpu.latency(gpu.all_bytes() + 4096));
-        if (near) CHECK(gpu.verify()); // the chain is gone, the data of the other kernels is back
+        if (gpu.memory_type().host_visible) CHECK(gpu.verify()); // the chain is gone, the data of the other kernels is back
         CHECK(gpu.run(Gpu_op::READ, 2).bytes == 2. * (double)gpu.bytes());
+    }
+    for (const auto& type : chosen->memory_types)
+    {
+        Gpu_options small;
+        small.bytes = 16u << 20;
+        small.memory_type = type.index;
+        step(("memory " + std::to_string(type.index) + ", " + type.name()).c_str());
+        if (!type.ordinary)
+        {
+            CHECK_THROWS(Gpu(*chosen, small));
+            continue;
+        }
+        try
+        {
+            Gpu gpu(*chosen, small);
+            CHECK(gpu.memory_type().index == type.index && gpu.verify() == type.host_visible);
+            const auto near = gpu.latency(16u << 10), far = gpu.latency(gpu.all_bytes());
+            CHECK(near && far && *near > 1e-9 && *near < 1e-4 && *far > 1.2 * *near); // a wrong chain would stay in the L1
+        }
+        catch (const std::invalid_argument& e) // some memories are not for buffers
+        {
+            step(e.what());
+        }
     }
     step("loads on the default memory");
     Gpu gpu(*chosen);

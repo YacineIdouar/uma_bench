@@ -147,26 +147,6 @@ one_cpu_round(const Topology& topology,
     }
 }
 
-void
-one_gpu_round(Gpu& gpu, const Cache_options& o, const Progress& say, Cache_bandwidth& result)
-{
-    say("gpu");
-    gpu.set_window(0, 0);
-    gpu.run_for(Gpu_op::COPY, warm_up);
-    double rates[2] = { 100e9, 100e9 }; // of the previous window: sets the length of a pass, about 2 ms
-    for (const size_t w : window_sizes(1024, gpu.all_bytes(), fine_from))
-    {
-        for (const auto op : { Gpu_op::READ, Gpu_op::WRITE })
-        {
-            double& rate = rates[op == Gpu_op::WRITE];
-            gpu.set_window(w, (size_t)std::ceil(rate * 2e-3 / (double)w));
-            rate = steady_rate(gpu.run_for(op, skipped + o.seconds), skipped, o.seconds);
-        }
-        result.points.push_back({ "gpu", w, rates[0], rates[1] });
-    }
-    gpu.set_window(0, 0);
-}
-
 // Time per byte in a window w, when a cache too small for it still serves a part of it: a - b / w. With b = 0, the
 // cache does not help any more.
 struct Tail
@@ -197,6 +177,27 @@ fit_tail(const std::vector<Point>& points, const size_t from, const size_t to, d
         f.error += std::pow(1. - f.at(points[i].window) * (points[i].*rate), 2.);
     return f;
 }
+}
+
+std::vector<Cache_bandwidth::Point>
+one_gpu_cache_round(Gpu& gpu, const double seconds, const size_t fine, const size_t last)
+{
+    std::vector<Point> points;
+    gpu.set_window(0, 0);
+    gpu.run_for(Gpu_op::COPY, warm_up);
+    double rates[2] = { 100e9, 100e9 }; // of the previous window: sets the length of a pass, about 2 ms
+    for (const size_t w : window_sizes(1024, std::min(last, gpu.all_bytes()), fine))
+    {
+        for (const auto op : { Gpu_op::READ, Gpu_op::WRITE })
+        {
+            double& rate = rates[op == Gpu_op::WRITE];
+            gpu.set_window(w, (size_t)std::ceil(rate * 2e-3 / (double)w));
+            rate = steady_rate(gpu.run_for(op, skipped + seconds), skipped, seconds);
+        }
+        points.push_back({ "gpu", w, rates[0], rates[1] });
+    }
+    gpu.set_window(0, 0);
+    return points;
 }
 
 std::optional<Cache_bandwidth::Possible>
@@ -328,7 +329,10 @@ measure_cache_bandwidth(const Topology& topology, Gpu* const gpu, const Cache_op
         };
         for (const auto& p : placements)
             one_cpu_round(topology, p, o, say, rounds[i]);
-        if (gpu) one_gpu_round(*gpu, o, say, rounds[i]);
+        if (!gpu) continue;
+        say("gpu");
+        const auto points = one_gpu_cache_round(*gpu, o.seconds, fine_from, gpu->all_bytes());
+        rounds[i].points.insert(rounds[i].points.end(), points.begin(), points.end());
     }
 
     // the same measures in all the rounds

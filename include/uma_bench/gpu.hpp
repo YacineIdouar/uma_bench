@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "uma_bench/export.hpp"
@@ -20,6 +21,20 @@ struct Gpu_memory_type
     bool host_visible = false;
     bool host_coherent = false;
     bool host_cached = false;
+    unsigned flags = 0;   // all the VkMemoryPropertyFlags, also those above
+    bool ordinary = true; // no other flag than those above: protected memory, or AMD's uncached one, need more than this
+
+    std::string name() const // "DEVICE_LOCAL|HOST_VISIBLE", or "none"
+    {
+        const std::pair<bool, const char*> all[] = { { device_local, "DEVICE_LOCAL" },
+                                                     { host_visible, "HOST_VISIBLE" },
+                                                     { host_coherent, "HOST_COHERENT" },
+                                                     { host_cached, "HOST_CACHED" } };
+        std::string s;
+        for (const auto& [set, flag] : all)
+            if (set) s += (s.empty() ? "" : "|") + std::string(flag);
+        return s.empty() ? "none" : s;
+    }
 };
 
 struct Gpu_info
@@ -86,7 +101,8 @@ class UMA_BENCH_EXPORT Gpu
     size_t window() const; // 0: none
 
     // Seconds between two reads that depend on each other, at random places of the first 'window' bytes. One thread of
-    // the GPU does it, after going through the window once. No value if the CPU cannot write in that memory.
+    // the GPU does it, after going through the window once. If the CPU cannot write in that memory, the GPU copies the
+    // places there. No value if the driver has no memory at all that the CPU can write.
     std::optional<double> latency(size_t window);
 
     void set_compute_iterations(uint32_t n); // length of a COMPUTE pass

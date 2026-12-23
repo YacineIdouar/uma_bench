@@ -152,7 +152,7 @@ noisy to tell: measure again on a quiet machine, do not guess.
 |---|---|---|---|---|
 | 6 P-cores | 1103 / 1269 | 760 / 403 | 376 / 198 | 84 / 45 |
 | 8 E-cores | 700 / 674 | 331 / 92 | 88 / 57 | 48 / 30 |
-| 2 low-power E-cores | 156 / 152 | 119 / 41 | none | 18 / 15 |
+| 2 LPE-cores (low-power E-cores) | 156 / 152 | 119 / 41 | none | 18 / 15 |
 | GPU | 2028 / 1745 | 958 / 539 | not measured apart | 79 / 74 |
 
 - **CPU:** each thread has its own window. The size of the caches comes from hwloc, and the window is about halfway between what
@@ -164,7 +164,10 @@ noisy to tell: measure again on a quiet machine, do not guess.
 - **Sizes that nothing declares** (every GPU, and the CPU of some Arm boards) come from the latency: `measure_cache_latency()`,
   then `use_latency()`. The bandwidth alone misses a cache as fast as the one above it: on the CIX P1, the L1 and the L2 both give
   104 GB/s. See below.
-- **Look at the curve** (`cache_curves.png` in the report) before trusting a level that was found, especially on a new GPU.
+- **A GPU level that is a part of the next one:** if the bandwidth of the two is the same within 10%, and the latency grows less than
+  1.5 times, the figures and the report keep only the second one. On the Core Ultra 7 256V, the search gives 32 KB (32 ns), then
+  192 KB (42 ns) with the same bandwidth: this is one cache of 192 KB. The CSV files keep both.
+- **Look at the curve** (`cache_curves.svg` in the report) before trusting a level that was found, especially on a new GPU.
 - **System cache** (or SLC): some chips have one more cache in front of the DRAM, shared by the CPU and the GPU, and nothing declares
   it. `find_possible_cache()` looks for a second step after the last known cache, on every device. The result is in `possible` and
   in `cache_possible.csv`, not in `levels`: the step may be small, and the curve does not say what causes it.
@@ -173,12 +176,14 @@ noisy to tell: measure again on a quiet machine, do not guess.
     finds the L3.
   - **In the figures and in the report**, the step is called `SLC` if the bandwidth falls less than 2.5 times. After a larger fall, it
     was the last cache of the device itself (the 2 MB of the GPU of the Ryzen AI 9 HX 370, 16 times faster than the DRAM). If the
-    devices do not agree on the size, the clearest fall is kept. On the five machines of `results/`, this gives an SLC to two:
+    devices do not agree on the size, the clearest fall is kept. A published size (`SYSTEM_CACHES` in `scripts/report.py`) always
+    replaces the estimate, and a step far from it is not the SLC. On the seven machines of `results/`, three have an SLC in the figures:
 
     | | Seen by | Size found | Read before / after | Write before / after | Is it one? |
     |---|---|---|---|---|---|
-    | M1 Ultra | The E-cores | ~112 MB | 85 / 72 GB/s | 79 / 61 GB/s | Yes: 96 MB in the published specifications. The figures use this size (`SYSTEM_CACHES` in `scripts/report.py`) |
-    | CIX P1 | The GPU | ~6 MB | 89 / 53 GB/s | 86 / 39 GB/s | Not confirmed: it may be a cache of the GPU |
+    | M1 Ultra | The E-cores | ~112 MB | 85 / 72 GB/s | 79 / 61 GB/s | Yes: 96 MB in the published specifications. The figures use this size |
+    | Core Ultra 7 256V | Nothing near 8 MB | ~24 MB (LPE-cores), ~96 MB (P-cores) | 57 / 50, 119 / 96 GB/s | 46 / 33, 46 / 40 GB/s | These steps are not: the published size is 8 MB. The figures show it without a measure |
+    | CIX P1 | The GPU | ~16 MB | 82 / 54 GB/s | 59 / 39 GB/s | Not confirmed, and doubtful: the bandwidth falls slowly, without a clear step, the latency of the GPU shows no cache after its L2, and no specification that we found has an SLC |
 
   - **It misses** a cache less than about 4 times larger than what is above it. All the cores together have large caches, so one
     core is measured alone too. The 4 MB of a Jetson AGX Orin are too small to be seen like this.
@@ -205,7 +210,7 @@ same time, so the time of a read is the latency. It jumps when the window no lon
 |---|---|---|---|---|---|
 | P-core | 48 KB, 1.1 ns | 2 MB, 3.5 ns, one per core | 16 MB, 16 ns | 128 ns | 48 KB, 2 MB, 24 MB |
 | E-core | 32 KB, 0.8 ns | 2 MB, 4.5 ns, for 4 cores | 16 MB, 17 ns | 112 ns | 32 KB, 2 MB for 4 cores, 24 MB |
-| Low-power E-core | 32 KB, 1.2 ns | 2 MB, 8.0 ns, for 2 cores | none | 156 ns | 32 KB, 2 MB for 2 cores |
+| LPE-core | 32 KB, 1.2 ns | 2 MB, 8.0 ns, for 2 cores | none | 156 ns | 32 KB, 2 MB for 2 cores |
 | GPU | 128 KB, 82 ns | 4 MB, 138 ns | | 318 ns | not declared |
 
 - **Other causes of a jump:** the translation of the addresses, when Linux gives no huge pages. If the bandwidth does not fall after
@@ -223,19 +228,58 @@ the cache, but the prefetcher. There are two kinds to avoid:
   replay it in the next ones. Arm has had one in its large cores since the Cortex-X1 and A78, which keeps its notes in the L2
   ([Triangel, 2024](https://arxiv.org/abs/2406.10627)).
 
-**What it did.** The first version of the sweep went through the window in a random order, but the same one at each turn. On the
-CIX P1, one core alone:
+**What it did.** The first version of the sweep went through the window in a random order, but the same one at each turn. This is all
+that it gave on the CIX P1 (23 December 2026), in ns per read, one core alone or the GPU. P, M1, M2 and M3 are Cortex-A720 cores, E
+is a Cortex-A520. In bold, the reads that take more than twice as long as in a larger window, up to four times larger:
 
-| Window | P-core (Cortex-A720) | E-core (Cortex-A520) | |
-|---|---|---|---|
-| 512 KB | 3.8 ns | 39 ns | Fits in the L2 of the P-core. The E-core has no L2 that the sweep can see |
-| 1 MB | 25 ns | 39 ns | No longer fits: the reads go to the L3 |
-| 1.5 MB | **4.4 ns** | 39 ns | More data, but six times faster: a cache cannot do that |
-| 4 MB | 5.6 ns | 39 ns | |
+| Window | P | M1 | M2 | M3 | E | GPU |
+|---|---|---|---|---|---|---|
+| 2 KB | 5.0 | 5.0 | 5.0 | 5.0 | 2.2 | 76.0 |
+| 3 KB | 4.0 | 4.2 | 5.0 | 5.0 | 2.3 | 76.0 |
+| 4 KB | 3.4 | 3.3 | 5.0 | 4.5 | 2.3 | 76.1 |
+| 6 KB | 3.3 | 3.3 | 3.6 | 3.3 | 2.3 | 76.3 |
+| 8 KB | 3.3 | 3.3 | 3.3 | 3.3 | 2.3 | 76.4 |
+| 12 KB | 3.3 | 3.1 | 3.3 | 3.3 | 2.3 | 76.6 |
+| 16 KB | 2.8 | 2.7 | 3.3 | 3.2 | 2.3 | 76.8 |
+| 24 KB | 2.7 | 2.7 | 2.9 | 2.7 | 2.3 | 83.6 |
+| 32 KB | 2.5 | 2.7 | 2.7 | 2.7 | 4.1 | 78.1 |
+| 48 KB | 2.1 | 2.1 | 2.6 | 2.7 | 25.0 | 142 |
+| 64 KB | 2.1 | 2.1 | 2.3 | 2.6 | 32.5 | 142 |
+| 96 KB | 4.8 | 4.8 | 5.1 | 5.2 | 37.1 | 134 |
+| 128 KB | 4.8 | 4.6 | 5.0 | 4.6 | 38.4 | 150 |
+| 192 KB | 4.4 | 4.5 | 4.7 | 4.3 | 38.8 | 150 |
+| 256 KB | 4.2 | 4.2 | 4.4 | 4.3 | 38.8 | 142 |
+| 384 KB | 4.0 | 3.9 | 4.4 | 4.3 | 39.0 | 142 |
+| 512 KB | 3.8 | 4.0 | 4.3 | 4.3 | 38.8 | 134 |
+| 768 KB | **20.1** | **10.7** | **12.5** | **19.7** | 38.9 | 134 |
+| 1 MB | **25.4** | 5.1 | 5.6 | **24.5** | 38.8 | 142 |
+| 1.5 MB | 4.4 | 4.8 | 5.3 | 5.2 | 38.8 | 162 |
+| 2 MB | 4.9 | 4.9 | 5.5 | 5.6 | 38.8 | 199 |
+| 3 MB | 5.1 | 5.2 | 5.5 | 5.7 | 39.3 | 462 |
+| 4 MB | 5.6 | 5.6 | 6.0 | 6.3 | 39.1 | 474 |
+| 6 MB | 7.1 | 6.6 | 7.2 | 7.7 | 41.4 | 478 |
+| 8 MB | 11.5 | 10.2 | 11.9 | 11.3 | 43.7 | 484 |
+| 12 MB | 26.4 | 23.1 | 26.6 | 25.6 | 48.1 | 525 |
+| 16 MB | 28.3 | 26.3 | 30.6 | 27.1 | 65.0 | 545 |
+| 24 MB | 67.9 | 65.1 | 70.8 | 72.0 | 115 | 566 |
+| 32 MB | 82.6 | 85.8 | 72.6 | 70.0 | 143 | 575 |
+| 48 MB | 59.6 | 61.3 | 93.3 | **157** | 176 | 586 |
+| 64 MB | 64.6 | 77.9 | 60.9 | 57.8 | 192 | 590 |
+| 96 MB | 97.7 | 136 | 198 | 89.1 | 208 | 646 |
+| 128 MB | 132 | 178 | 165 | 126 | 216 | 684 |
 
-The analysis took the 25 ns for the noise of another program, as a latency cannot fall when the window grows. It then missed the end
-of the L2 on three of the four types of A720 cores (1.5 to 6 MB instead of about 512 KB), and the figure showed an L3 of 64 MB. That the A720 has this prefetcher is very likely, but no document
-that we found says so.
+- **2 to 64 KB, the L1.** It should give the same time everywhere. The fall from 5.0 ns to 2.1 ns (P) or 2.6 ns (M3) is the clock, which rises from 800 MHz:
+  the second error of this version.
+- **96 to 512 KB, the L2** of the A720 cores, about 4 ns. The E-core has none that the sweep can see: it goes from its L1 to 39 ns.
+- **768 KB and 1 MB:** the window no longer fits in the L2. The reads go to the L3, and take up to 25 ns. At 1 MB, the M1 and M2 cores
+  already show the error of the next line.
+- **1.5 to 6 MB: the error.** There is more data, but the A720 cores are back to 4 to 8 ns, as if it were in the L2. A cache cannot do
+  that. The E-core stays at 39 ns, the time of the L3 for it.
+- **From 12 MB on,** the end of the L3, then the DRAM. The times of the A720 cores go up and down there: do not use them.
+
+The analysis took the bold values for the noise of another program, as a latency cannot fall when the window grows. It then missed
+the end of the L2 on three of the four types of A720 cores (1.5 to 6 MB instead of about 512 KB), and the figure showed an L3 of
+64 MB. That the A720 has this prefetcher is very likely, but no document that we found says so.
 
 **What the sweep does now.** Each turn still reads every line once, so a cache has as much to hold, but in another order. What a
 prefetcher learned in one turn is wrong in the next one. With five lines:
@@ -251,8 +295,19 @@ prefetcher learned in one turn is wrong in the next one. With five lines:
 - **The measure begins in the middle of a turn.** The first lines of an order may be, by chance, the last ones of the order before. Even
   a cache that is too small still holds them, and would seem larger.
 - **The orders are the same in each run:** the random numbers always start from the same seed.
-- **Still to check:** the new sweep has not run on the CIX P1 yet. 1.5 MB must no longer be faster than 1 MB there.
 - **The GPU keeps a single order:** the two GPUs measured so far (Intel laptop, CIX P1) show no such fall.
+
+**Checked on the CIX P1.** With the new sweep, the latency never falls when the window grows, on any type of core. The L1 takes 1.5 ns,
+which is 4 cycles at 2.6 GHz:
+
+| ns per read, one P-core | 2 KB | 64 KB | 512 KB | 1 MB | 1.5 MB | 4 MB | 12 MB | 16 MB | 24 MB | 128 MB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Same order at each turn | 5.0 | 2.1 | 3.8 | 25.4 | 4.4 | 5.6 | 26.4 | 28.3 | 67.9 | 132 |
+| Another order at each turn | 1.5 | 1.6 | 3.6 | 25.1 | 30.9 | 36.5 | 42.8 | 50.8 | 132 | 219 |
+
+All the A720 cores now have the same caches: 64 KB of L1 and 512 KB of L2 each. The E-cores have 32 KB of L1, then the L3. This L3
+seems to hold 16 MB, as only a few reads miss it there, but the published size is 12 MB
+([Radxa](https://docs.radxa.com/en/orion/o6)). We do not know where the difference comes from.
 
 | Option (`Latency_options`) | Default | Meaning |
 |---|---|---|
@@ -266,6 +321,29 @@ prefetcher learned in one turn is wrong in the next one. With five lines:
 | `placements` | All the cores of each type, then one core of the first type | Cores to test, one placement at a time |
 | `seconds` | 0.06 s | Length of each measure. The warm-up, 0.3 s, is done once per device |
 | `rounds` | 3 | How many times everything is measured. The median is kept |
+
+#### Does the kind of GPU memory matter? `measure_gpu_memories()`
+
+A Vulkan driver has several kinds of memory, also when they are all in the same DRAM. The flags say who can use it, and how. All the
+other benchmarks use a single one: `DEVICE_LOCAL`, `HOST_VISIBLE` and `HOST_COHERENT`, without `HOST_CACHED` if possible. This one
+runs the same measures on each kind: the bandwidth alone and with the CPU, the caches of the GPU, and its latency.
+
+- **One kind for each set of flags.** Protected memory, and AMD's own flags (memory that the GPU does not cache), are left out.
+- **The same size everywhere,** set by the smallest heap: a larger memory could seem faster or slower.
+- **The kinds take turns** at each round, and another one begins each time. A chip that heats up slows them all down.
+- **All the rounds are saved,** to compare a difference with the noise. The CPU alone is measured each time too. It does not use
+  the memory of the GPU, so its bandwidth must not change: if it does, the machine was not quiet.
+- **What it does not measure:** the CPU never reads or writes the memory of the GPU. That is where `HOST_CACHED` should help.
+
+On the laptop (Core Ultra 7 165H, 23 December 2026, 3 rounds, with 5 GB/s of traffic from other programs):
+
+| | `DEVICE_LOCAL` | + `HOST_VISIBLE`, `HOST_COHERENT` | + `HOST_CACHED` |
+|---|---|---|---|
+| GPU reads alone | 72.4 GB/s | 72.2 GB/s | 67.7 GB/s |
+| GPU writes alone | 63.5 GB/s | 64.6 GB/s | 36.9 GB/s |
+| GPU copies alone | 63.1 GB/s | 63.2 GB/s | 60.2 GB/s |
+| GPU reads while the CPU writes: GPU, CPU | 12.2, 36.9 GB/s | 12.0, 36.9 GB/s | 28.7, 21.9 GB/s |
+| GPU latency in 128 MB | 326 ns | 321 ns | 399 ns |
 
 ### 2.7 What does a write really cost?
 
@@ -289,7 +367,7 @@ will follow.
 
 | How the write is done | DRAM reads, per byte written | DRAM writes | Where we see it |
 |---|---|---|---|
-| Write-back, the line is read first (*write-allocate*) | 1 | 1 | E-cores and low-power E-cores |
+| Write-back, the line is read first (*write-allocate*) | 1 | 1 | E-cores and LPE-cores |
 | Write-back, the core guesses that the whole line will be replaced and skips the read | Between 0 and 1 | 1 | P-cores, for two lines out of three |
 | Non-temporal store: goes around the caches | 0 | 1 | `WRITE_NT` and `COPY_NT` |
 | Write-through: each store also goes to the next level at once | Depends on the cache | 1 | Not in the L1 of these CPUs |
@@ -312,14 +390,14 @@ GB/s, with all the cores of each type. The traffic of the DRAM comes from its co
 | | non-temporal | 70 | 0 | 70 | 70 | none |
 | 8 E-cores | ordinary | 29 | 29 | 29 | 57 | 99% |
 | | non-temporal | 71 | 0 | 71 | 71 | none |
-| 2 low-power E-cores | ordinary | 17 | 17 | 17 | 33 | 101% |
+| 2 LPE-cores | ordinary | 17 | 17 | 17 | 33 | 101% |
 | | non-temporal | 28 | 0 | 28 | 28 | none |
 | GPU | ordinary | 71 | 0 | 71 | 71 | none |
 
 101% means all of them: the counters are only right within 1.5%. The values are rounded, so the sums may differ by 1.
 
 - **The E-cores are not slow at writing, they do twice the work.** They write 29 GB/s but move 57. Without the hidden read, they
-  write 71 GB/s: 2.4 times as much, and the same as the GPU. The factor is 1.6 on the P-cores and 1.7 on the low-power ones.
+  write 71 GB/s: 2.4 times as much, and the same as the GPU. The factor is 1.6 on the P-cores and 1.7 on the LPE-cores.
 - **The GPU never reads first.** It replaces whole lines and the counters see no read. Its write bandwidth is its real traffic.
 - **Copies have the same problem, in the half that is written.** The E-cores read 99% of these lines first: they copy at 35 GB/s
   and the DRAM moves 52. The P-cores read only 1% of them, so they skip the read more often in a copy than in a write.
@@ -438,7 +516,7 @@ A placement is written `KIND:THREADS[:apart|together][:siblings]`:
 | `E:4` | 4 E-cores, two in each L2 group | Cores that share as little as possible |
 | `E:4:together` | 4 E-cores in one L2 group | The effect of sharing an L2 |
 | `P:4:siblings` | 2 P-cores, both threads of each | The effect of sharing a core |
-| `LPE:0` | Both low-power cores (0: as many as possible) | Cores outside the L3 |
+| `LPE:0` | Both LPE-cores (0: as many as possible) | Cores outside the L3 |
 | `all:0` | One thread on each of the 16 cores | The most the CPU can ask for |
 
 The `avoid` field of `Placement` leaves the cores of given CPUs free, for example the one of your measuring thread.
@@ -534,7 +612,7 @@ both. Use it to compare a run with the counters, or to know one side's traffic, 
 | Function | What it does | Why use it |
 |---|---|---|
 | `Machine::detect(topology)` | Processor, kernel, memory modules, and a name for the results folder | Label the results |
-| `dram_peak()` | Theoretical bandwidth, from the memory modules: 89.6 GB/s on the laptop | Express results as a part of the peak, and spot impossible ones. No value if the firmware does not describe the modules |
+| `dram_peak()` | Theoretical bandwidth, from the memory modules: 89.6 GB/s on the laptop | Express results as a part of the peak, and spot impossible ones. No value if the firmware does not describe the modules: the figures then use the published one, if it is in `PEAKS` in `scripts/report.py` (448 GB/s for the BC-250) |
 | `current_settings(topology, render_node)` | Clock limits, governor, power limits, mains or battery... | Two runs that disagree often had different settings. Take them just before each run |
 
 ### 3.7 Comparing and saving: `results.hpp`
@@ -611,8 +689,10 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 | `build/uma-bench settle` | `measure_background()`, then B2 | 3 min |
 | `build/uma-bench bandwidth` | `measure_background()`, then B3 | 1 min |
 | `build/uma-bench caches` | `measure_background()`, then the caches of B3 | 2 min |
-| `scripts/report.py results/<machine>` | Tables and figures, in `report.md` | |
-| `scripts/snapshot.py results/<machine>` | `NAME_architecture.svg` and `.png`, where `NAME` is a short name such as `M1u` or `AI370`: (a) caches and memory with the bandwidth of each level, (b) how the CPU and the GPU share the DRAM. The caption is in the `.txt` file. `--out FILE.pdf` for a paper | |
+| `build/uma-bench memory` | `measure_background()`, then `measure_gpu_memories()`. Not in `run.sh` | 1 min for each kind of memory |
+| `scripts/memories.py results/<machine>` | The kinds of memory side by side: `memories.svg` and `memories.md`. `--pdf` for a paper | |
+| `scripts/report.py results/<machine>` | Tables in `report.md`, and figures in SVG. `--pdf`: also in PDF, for LaTeX | |
+| `scripts/snapshot.py results/<machine>` | `NAME_architecture.svg`, where `NAME` is a short name such as `M1u` or `AI370`: (a) caches and memory with the bandwidth of each level, (b) how the CPU and the GPU share the DRAM. The caption is in the `.txt` file. If the latencies of all the cores were measured (`uma-bench caches --latency`), `NAME_latency.svg` too: the same machine, with the latencies only (`--latency`: this one alone). `--pdf`: also in PDF, for LaTeX | |
 | `sudo scripts/clocks.sh lock`, then `restore` | Fixes the clocks, then puts them back | |
 
 `uma-bench` also takes `--out DIR`, `--gpu NAME`, `--no-gpu`, `--drift S` and `--quick`. Without `--out`, a new run replaces the

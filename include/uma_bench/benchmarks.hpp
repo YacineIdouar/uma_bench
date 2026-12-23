@@ -325,4 +325,54 @@ use_latency(Cache_bandwidth& result, const Cache_latency& latency, const Topolog
 UMA_BENCH_EXPORT Cache_bandwidth
 measure_cache_bandwidth(const Topology& topology, Gpu* gpu, const Cache_options& options = {},
                         const Progress& progress = {});
+
+// ------------------------------------------------------------- B3, memories: does the kind of GPU memory change anything?
+struct Memory_options
+{
+    double seconds = 0.5;        // of each bandwidth measure, after 0.3 s of warm-up
+    double cache_seconds = 0.06; // of each window
+    size_t rounds = 3; // all the measures on every memory, this many times. The memories take turns, and another one begins
+                       // each round: a chip that heats up slows them all down
+};
+
+// The measures of B3, on each kind of memory that the driver has for the GPU. The CPU keeps its own memory: it does not
+// touch the one of the GPU. All the rounds are kept, to see which differences are larger than the noise.
+struct Gpu_memories
+{
+    struct Rate // of one round
+    {
+        int memory = 0; // index of the Gpu_memory_type
+        size_t round = 0;
+        std::string cpu_op, gpu_op; // "none": this side sleeps. The CPU alone does not depend on the memory: it shows the noise
+        double cpu_bytes_per_second = 0., gpu_bytes_per_second = 0.;
+    };
+    struct Window
+    {
+        int memory = 0;
+        size_t round = 0;
+        size_t window = 0;
+        double read = 0., write = 0.; // bytes/s; see Cache_bandwidth
+    };
+    struct Latency
+    {
+        int memory = 0;
+        size_t round = 0;
+        size_t window = 0;
+        double ns = 0.; // see Cache_latency
+    };
+    std::vector<Gpu_memory_type> memories; // one for each set of flags, in the order of the driver
+    int usual = 0;                         // index of the one that all the other benchmarks use
+    std::string cpu;                       // the CPU threads, see Placement
+    std::vector<Rate> rates;
+    std::vector<Window> windows;
+    std::vector<Latency> latencies;
+
+    // memory_types.csv, memory_bandwidth.csv, memory_curves.csv, memory_latency.csv
+    UMA_BENCH_EXPORT void save(const std::string& dir) const;
+};
+
+// Opens the GPU on one memory at a time. The CPU side is all the cores.
+UMA_BENCH_EXPORT Gpu_memories
+measure_gpu_memories(const Topology& topology, const Gpu_info& gpu, const Memory_options& options = {},
+                     const Progress& progress = {});
 }

@@ -149,6 +149,9 @@ describe(const VkPhysicalDevice device, const int index)
         t.host_visible = f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         t.host_coherent = f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         t.host_cached = f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        t.flags = f;
+        t.ordinary = !(f & ~(VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
         g.memory_types.push_back(t);
     }
     return g;
@@ -315,7 +318,7 @@ struct Gpu::Impl
         if (!bytes) throw std::invalid_argument("Gpu: the memory must be at least 4096 bytes");
         size_t heap = 0;
         for (const auto& t : info.memory_types)
-            if (t.device_local && (o.memory_type < 0 || o.memory_type == t.index)) heap = std::max(heap, t.heap_bytes);
+            if (o.memory_type < 0 ? t.device_local : o.memory_type == t.index) heap = std::max(heap, t.heap_bytes);
         const size_t room = std::min<size_t>(p.limits.maxStorageBufferRange, heap / 4) / bytes;
         parts = std::clamp<size_t>(std::min<size_t>(o.parts, room), 1, in_flight);
         groups = std::min(o.groups, p.limits.maxComputeWorkGroupCount[0]);
@@ -323,14 +326,14 @@ struct Gpu::Impl
 
         VkBufferCreateInfo buffer_info{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
         buffer_info.size = bytes * parts;
-        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT; // see upload()
         check(vkCreateBuffer(device, &buffer_info, nullptr, &buffer), "vkCreateBuffer()");
         VkMemoryRequirements needs;
         vkGetBufferMemoryRequirements(device, buffer, &needs);
         int best = -1, best_score = -1;
         for (const auto& t : info.memory_types)
         {
-            if (!(needs.memoryTypeBits & (1u << t.index))) continue;
+            if (!(needs.memoryTypeBits & (1u << t.index)) || !t.ordinary) continue;
             if (o.memory_type >= 0 && o.memory_type != t.index) continue;
             const int score = 4 * t.device_local + 2 * (t.host_visible && t.host_coherent) + !t.host_cached;
             if (score > best_score)
@@ -346,6 +349,83 @@ struct Gpu::Impl
         alloc.memoryTypeIndex = (uint32_t)best;
         check(vkAllocateMemory(device, &alloc, nullptr, &memory), "vkAllocateMemory()");
         check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory()");
+    }
+
+    // Memory that the CPU can write, mapped. The caches of the CPU count if it is not coherent.
+    void* map() const
+    {
+        void* mapped = nullptr;
+        check(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
+        return mapped;
+    }
+
+    VkMappedMemoryRange whole() const
+    {
+        VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        range.memory = memory;
+        range.size = VK_WHOLE_SIZE;
+        return range;
+    }
+
+    // 'fill' writes the first 'size' bytes. Directly if the CPU can, or else in another memory that the GPU then copies.
+    // Returns false if there is no such memory.
+    template<typename Fill>
+    bool upload(const size_t size, const Fill& fill)
+    {
+        if (type.host_visible)
+        {
+            fill(map());
+            const VkMappedMemoryRange range = whole();
+            if (!type.host_coherent) check(vkFlushMappedMemoryRanges(device, 1, &range), "vkFlushMappedMemoryRanges()");
+            vkUnmapMemory(device, memory);
+            return true;
+        }
+        struct Staging
+        {
+            VkDevice device;
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            ~Staging()
+            {
+                vkDestroyBuffer(device, buffer, nullptr);
+                vkFreeMemory(device, memory, nullptr);
+            }
+        } staging{ device };
+        VkBufferCreateInfo buffer_info{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        buffer_info.size = size;
+        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        check(vkCreateBuffer(device, &buffer_info, nullptr, &staging.buffer), "vkCreateBuffer()");
+        VkMemoryRequirements needs;
+        vkGetBufferMemoryRequirements(device, staging.buffer, &needs);
+        VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        alloc.allocationSize = needs.size;
+        const auto usable = std::find_if(info.memory_types.begin(), info.memory_types.end(), [&](const Gpu_memory_type& t)
+                                         { return t.ordinary && t.host_visible && t.host_coherent && needs.memoryTypeBits & (1u << t.index); });
+        if (usable == info.memory_types.end()) return false;
+        alloc.memoryTypeIndex = (uint32_t)usable->index;
+        check(vkAllocateMemory(device, &alloc, nullptr, &staging.memory), "vkAllocateMemory()");
+        check(vkBindBufferMemory(device, staging.buffer, staging.memory, 0), "vkBindBufferMemory()");
+        void* mapped = nullptr;
+        check(vkMapMemory(device, staging.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
+        fill(mapped);
+
+        const VkCommandBuffer c = slots[0].commands;
+        const VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer()");
+        const VkBufferCopy all{ 0, 0, size };
+        vkCmdCopyBuffer(c, staging.buffer, buffer, 1, &all);
+        VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0,
+                             nullptr, 0, nullptr);
+        check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
+        VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &c;
+        check(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit()");
+        check(vkQueueWaitIdle(queue), "vkQueueWaitIdle()"); // before the staging memory goes away
+        return true;
     }
 
     void build_pipelines()
@@ -577,18 +657,18 @@ Gpu::latency(const size_t window)
 {
     const size_t links = window / link_size;
     if (links < 2 || window > all_bytes()) throw std::invalid_argument("Gpu::latency: no chain of this size");
-    if (!impl->type.host_visible || !impl->type.host_coherent) return {};
     if (!impl->chase_pipeline)
         impl->chase_pipeline = impl->build_pipeline(shaders::chase_spv, sizeof(shaders::chase_spv), nullptr);
     if (impl->chain != links * link_size)
     {
-        void* mapped = nullptr;
-        check(vkMapMemory(impl->device, impl->memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
         constexpr size_t words = link_size / sizeof(uint32_t);
         const std::vector<uint32_t> next = random_cycle(links);
-        for (size_t i = 0; i < links; i++)
-            ((uint32_t*)mapped)[i * words] = (uint32_t)(next[i] * words);
-        vkUnmapMemory(impl->device, impl->memory);
+        const auto fill = [&](void* const mapped)
+        {
+            for (size_t i = 0; i < links; i++)
+                ((uint32_t*)mapped)[i * words] = (uint32_t)(next[i] * words);
+        };
+        if (!impl->upload(links * link_size, fill)) return {};
         impl->chain = links * link_size;
     }
     // Two passes, the first one only fills the caches. The small caches may be emptied between them: enough turns for that
@@ -624,16 +704,17 @@ Gpu::compute_iterations() const
 bool
 Gpu::verify()
 {
-    if (!impl->type.host_visible || !impl->type.host_coherent) return false;
-    void* mapped = nullptr;
-    check(vkMapMemory(impl->device, impl->memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
-    const float* const data = (const float*)mapped;
+    if (!impl->type.host_visible) return false;
+    const float* const data = (const float*)impl->map();
     const size_t n = impl->bytes / 16, half = n / 2, parts = impl->parts;
     // the same formula as in shaders/load.comp; a prime step visits every group and every thread of a group
     const auto expected = [](const size_t i) { return (float)i * 1.0001f + 1.f; };
     std::string wrong;
     const auto compare = [&](const char* const op, const size_t to, const size_t from, const size_t count)
     {
+        const VkMappedMemoryRange range = impl->whole();
+        if (!impl->type.host_coherent)
+            check(vkInvalidateMappedMemoryRanges(impl->device, 1, &range), "vkInvalidateMappedMemoryRanges()");
         for (size_t k = 0; k <= count && wrong.empty(); k += 997)
         {
             const size_t i = std::min(k, count - 1);

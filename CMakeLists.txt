@@ -46,6 +46,7 @@ add_library(uma_bench
     src/benchmarks_bandwidth.cpp
     src/benchmarks_caches.cpp
     src/benchmarks_latency.cpp
+    src/benchmarks_memories.cpp
     src/counters.cpp
     src/cpu_load.cpp
     src/machine.cpp
