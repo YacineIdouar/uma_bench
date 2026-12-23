@@ -1,5 +1,7 @@
 // The GPU kernels write what they should, and their times make sense. Skipped without an integrated GPU.
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 
 #include "check.hpp"
 #include "uma_bench/gpu.hpp"
