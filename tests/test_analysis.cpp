@@ -1,10 +1,12 @@
 // Statistics, result files and the analysis of the benchmarks, on invented measures whose answer is known.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 
+#include "../src/chain.hpp"
 #include "check.hpp"
 #include "uma_bench/benchmarks.hpp"
 
@@ -207,23 +209,50 @@ main()
     const std::vector<Cache_bandwidth::Point> single = { { "gpu", 1024, 1e9, 1e9 } };
     CHECK(!find_possible_cache({}, 1024) && !find_possible_cache(single, 1024) && !find_possible_cache(single, 0));
 
+    // the chain of the latency: each turn goes once through every link, in another order than the turn before
+    for (const size_t links : { 32u, 1000u })
+    {
+        std::vector<char*> memory(links * link_size / sizeof(char*));
+        char* const data = (char*)memory.data();
+        write_chain(data, links);
+        std::vector<size_t> before;
+        const char* p = data;
+        for (size_t turn = 0; turn < 9; turn++)
+        {
+            std::vector<size_t> order;
+            for (size_t i = 0; i < links; i++, p = *(char* const*)p)
+                order.push_back((size_t)(p - data) / link_size);
+            size_t same = 0;
+            for (size_t i = 0; turn && i < links; i++)
+                same += order[i] == before[i];
+            CHECK(order[0] == 0 && same < links / 4);
+            before = order;
+            std::sort(order.begin(), order.end());
+            for (size_t i = 0; i < links; i++)
+                if (order[i] != i) CHECK(!"a link is missing");
+        }
+    }
+
     // latency: what the sweep gave on a Core Ultra 7 165H, whose real sizes are known. 2, 3, 4, 6... KB
-    const std::vector<double> p_one = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 1.1, 1.2, 3.7, 3.6, 3.7, 3.7, 3.7, 3.7,
-        3.7, 3.7, 3.7, 3.8, 8.6, 16.9, 16.5, 28.1, 27.1, 17.8, 24.7, 72.9, 94.6, 116.5, 126.8, 128.3,
-        129.7 };
-    const std::vector<double> p_all = { 1.2, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 3.6, 3.6, 3.6, 3.6, 3.6, 3.6,
-        3.6, 3.6, 3.6, 3.7, 4.1, 18.9, 24.6, 77.0, 115.7, 109.1, 116.6 };
-    const std::vector<double> e_one = { 1.1, 1.1, 1.1, 1.1, 1.0, 1.0, 1.1, 1.1, 1.1, 7.0, 7.2, 6.8, 6.6, 6.6, 6.6, 6.5,
-        7.0, 7.4, 7.7, 8.2, 9.4, 21.3, 24.1, 23.2, 27.4, 60.3, 76.1, 138.4, 146.4, 128.6, 138.3, 129.9,
-        133.8 };
-    const std::vector<double> e_all = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2, 7.2,
-        7.7, 26.9, 28.5, 31.2, 25.8, 57.1, 78.9, 104.6, 117.5, 196.1, 153.8 };
-    const std::vector<double> lpe_one = { 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.3, 8.1, 8.0, 8.1, 8.1, 8.1, 8.1, 8.1,
-        8.1, 8.1, 8.1, 8.1, 17.1, 153.8, 158.6, 161.0, 162.7, 160.4, 156.1, 159.5, 159.5, 160.4, 159.2, 160.9,
-        158.7 };
+    const std::vector<double> p_one = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 2.5, 3.2, 3.4, 3.6, 3.6, 3.5, 3.5, 3.7, 3.7, 3.7, 4.2,
+        11.4, 13.6, 15.7, 17.3, 21.4, 67.0, 131.3, 135.5, 134.7, 140.7, 130.9, 128.0 };
+    const std::vector<double> p_all = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 2.5, 3.2, 3.4, 3.5, 3.5, 3.6, 3.6, 3.6, 3.6, 3.6, 3.8,
+        12.3, 19.5, 66.5, 103.0, 122.8, 124.1 };
+    const std::vector<double> e_one = { 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.9, 4.0, 4.5, 5.1, 5.1, 5.2, 5.5, 5.5, 5.3, 5.3, 5.5, 6.6, 6.0,
+        16.2, 16.0, 17.2, 17.2, 19.9, 28.5, 100.5, 111.6, 130.2, 139.5, 131.3, 134.4 };
+    const std::vector<double> e_all = { 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.1, 1.2, 5.2, 6.1, 6.8, 6.9, 7.1, 7.1, 7.2, 7.4, 17.6, 19.2, 20.8, 22.1,
+        59.3, 90.6, 124.4, 135.1, 126.4, 141.7 };
+    const std::vector<double> lpe_one = { 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.2, 1.3, 5.8, 6.8, 7.6, 7.8, 8.0, 8.0, 8.0, 8.1, 8.1, 8.1, 8.2, 20.9,
+        123.1, 158.5, 160.1, 162.2, 160.6, 159.7, 164.9, 159.4, 161.6, 158.5, 158.5, 156.2 };
     const std::vector<double> gpu_one = { 79.2, 79.5, 87.2, 80.2, 93.6, 81.6, 82.4, 94.3, 86.2, 89.8, 93.5, 93.4, 99.9, 117.8, 144.6, 142.4,
         143.4, 139.2, 139.8, 138.3, 138.3, 145.1, 150.8, 270.4, 322.0, 319.7, 321.8, 321.4, 326.7, 325.1, 324.1, 317.9,
         329.5 };
+    // CIX P1: the E-cores go from their L1 to the L3 of 12 MB; after the L2 of the GPU, the latency only rises slowly
+    const std::vector<double> cix_e = { 2.2, 2.3, 2.3, 2.3, 2.3, 2.3, 2.3, 2.3, 4.1, 25.0, 32.5, 37.1, 38.4, 38.8, 38.8, 39.0, 38.8, 38.9, 38.8,
+        38.8, 38.8, 39.3, 39.1, 41.4, 43.7, 48.1, 65.0, 114.7, 143.1, 176.2, 192.1, 207.7, 215.8 };
+    const std::vector<double> cix_gpu = { 76.0, 76.0, 76.1, 76.3, 76.4, 76.6, 76.8, 83.6, 78.1, 142.4, 142.4, 134.2, 150.2, 150.0, 141.8, 141.7,
+        133.7, 133.7, 141.6, 162.2, 198.6, 461.7, 473.8, 477.7, 484.1, 525.3, 545.0, 566.2, 574.9, 586.1, 589.6,
+        646.1, 684.0 };
     const auto latency_curve = [](const std::string& device, const std::vector<double>& ns)
     {
         std::vector<Cache_latency::Point> points;
@@ -233,8 +262,9 @@ main()
     };
     auto found = find_latency_levels(latency_curve("cpu P:1", p_one), latency_curve("cpu P:0", p_all));
     CHECK(found.size() == 4 && found[0].device == "cpu P" && found[3].name == "DRAM" &&
-          std::fabs(found[3].ns / 128. - 1.) < 0.05);
-    CHECK(found.size() == 4 && found[0].bytes == 48u << 10 && found[1].bytes == 2u << 20 && found[2].bytes == 24u << 20);
+          std::fabs(found[3].ns / 131. - 1.) < 0.05);
+    CHECK(found.size() == 4 && found[0].bytes == 48u << 10 && found[1].bytes == 2u << 20 &&
+          found[2].bytes >= 16u << 20 && found[2].bytes <= 24u << 20); // the other programs use a part of the L3
     CHECK(found.size() == 4 && found[1].share == 2u << 20 && found[2].share >= 4u << 20 &&
           found[2].share <= 6u << 20); // one L2 per core; 24 MB for 6 cores
     found = find_latency_levels(latency_curve("cpu E:1", e_one), latency_curve("cpu E:0", e_all));
@@ -245,6 +275,10 @@ main()
     CHECK(found.size() == 3 && found[0].bytes == 32u << 10 && found[1].bytes == 2u << 20 && found[1].share == 2u << 20);
     found = find_latency_levels(latency_curve("gpu", gpu_one));
     CHECK(found.size() == 3 && found[0].bytes >= 128u << 10 && found[0].bytes <= 192u << 10 && found[1].bytes == 4u << 20);
+    found = find_latency_levels(latency_curve("cpu E:1", cix_e));
+    CHECK(found.size() == 3 && found[0].bytes == 32u << 10 && found[1].bytes == 12u << 20);
+    found = find_latency_levels(latency_curve("gpu", cix_gpu));
+    CHECK(found.size() == 3 && found[0].bytes == 32u << 10 && found[1].bytes == 2u << 20); // no cache of 64 MB
     CHECK(find_latency_levels({}).empty() && find_latency_levels(latency_curve("gpu", { 5., 5., 5., 5. })).empty());
     // the bandwidth sees one cache where there are two, equally fast: the latency gives both
     {
@@ -298,7 +332,7 @@ main()
         use_latency(b, l, unknown);
         CHECK(b.levels.size() == 3 && b.levels[0].declared && b.levels[1].declared && b.levels[1].bytes == 2u << 20);
         CHECK(b.levels.size() == 3 && b.levels[2].name == "L3" && b.levels[2].by_latency && !b.levels[2].declared &&
-              b.levels[2].bytes == 24u << 20 && near(b.levels[2].read, 200e9));
+              b.levels[2].bytes >= 16u << 20 && near(b.levels[2].read, 200e9));
 
         // every size is declared: nothing to sweep
         Latency_options o;

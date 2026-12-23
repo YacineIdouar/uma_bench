@@ -71,6 +71,8 @@ class Part:
         self.l3s = l3s        # indices of the L3 caches that these cores use
         self.dram = dram      # {"read": bytes per second, "write": ...}, alone; None: not measured
         self.levels = {level["level"]: level for level in levels}  # lines of cache_levels.csv
+        measured = {level["size"] for level in levels} == {"latency"}
+        self.no_l2 = measured and "L3" in self.levels and "L2" not in self.levels  # the L3 comes just after the L1
         self.x = self.width = 0
         self.cells = []  # left edge of each core
 
@@ -92,7 +94,8 @@ def read_parts(info, alone, levels, shared):
         for core in cores:
             groups.setdefault((cache_of("l3", core[0]), cache_of("l2", core[0])), []).append(core)
         order = sorted(groups, key=lambda k: [-1 if v is None else v for v in k])
-        together = shared.get(f"cpu {name}", {}).get("L2")
+        mine = levels.get(f"cpu {name}:0", ())
+        together = shared.get(f"cpu {name}", {}).get("L2") if any(level["level"] == "L2" for level in mine) else None
         split = []  # one L2 each. If its size is not declared, those who share it are not known either: the latency tells
         for k in order:
             size = 0 if k[1] is None else info["l2"][k[1]]["bytes"]
@@ -103,7 +106,7 @@ def read_parts(info, alone, levels, shared):
                           clock_text(settings, f"cpu_{name}", "khz", kind["max_mhz"]), CPU, CPU,
                           split,
                           sorted({k[0] for k in groups if k[0] is not None}), alone.get(f"cpu {name}:0"),
-                          levels.get(f"cpu {name}:0", ())))
+                          mine))
     chip = next((g for g in info["gpus"] if g["integrated"]), None)
     if chip:
         parts.append(Part("GPU", clock_text(settings, "gpu", "mhz"), GPU, GPU_LINE, dram=alone.get("gpu"),
@@ -199,10 +202,11 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right, system):
                     known = l1.get(core[0])
                     box(x, tops["L1"], cell, CACHE_H, CPU_CACHE, p.line,
                         size_text(known or p.levels.get("L1", {}).get("bytes"), not known), bool(known), 6)
-            box(xs[0], tops["L2"], cell * len(cores), CACHE_H, CPU_CACHE, p.line,
-                size_text(l2 or p.levels.get("L2", {}).get("bytes"), not l2), bool(l2))
+            if not p.no_l2:
+                box(xs[0], tops["L2"], cell * len(cores), CACHE_H, CPU_CACHE, p.line,
+                    size_text(l2 or p.levels.get("L2", {}).get("bytes"), not l2), bool(l2))
         for n in names:
-            if n == "SLC" or (p.groups and (n in ("L1", "L2") or (n == "L3" and p.l3s))):
+            if n == "SLC" or (p.groups and (n == "L1" or (n == "L2" and not p.no_l2) or (n == "L3" and p.l3s))):
                 bottoms.append((n, tops[n] + CACHE_H))
             elif not p.groups and n in p.levels:
                 box(p.x, tops[n], p.width, CACHE_H, GPU_CACHE, p.line, size_text(p.levels[n]["bytes"], True))
@@ -329,6 +333,10 @@ def main():
         alone.setdefault(b["device"], {})[b["op"]] = b["bytes_per_s"]
     levels, _, system = cache_results(folder, info)
     levels = grouped(levels + ([system] if system else []), "device")
+    for kind in info["core_kinds"]:  # those that use the only L3, although the firmware does not say so
+        found = any(level["level"] == "L3" and level["size"] == "latency" for level in levels.get(f"cpu {kind['name']}:0", ()))
+        if found and len(info["l3"]) == 1 and not set(kind["cpus"]) & set(info["l3"][0]["cpus"]):
+            info["l3"][0]["cpus"] += kind["cpus"]
     mixes = rows(folder, "bandwidth_together.csv")
     for found, command in ((alone, "bandwidth"), (levels, "caches")):
         if not found:

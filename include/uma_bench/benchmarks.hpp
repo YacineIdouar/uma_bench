@@ -218,7 +218,7 @@ struct Latency_options
 {
     bool everywhere = false;       // also on the cores whose caches are declared, to compare
     double seconds = 0.005;        // of each measure
-    size_t rounds = 3;             // all the measures, this many times; the median is kept
+    size_t rounds = 3;             // all the measures, this many times; the fastest is kept: other programs only add time
     size_t largest = 128u << 20;   // bytes of the largest window
 };
 

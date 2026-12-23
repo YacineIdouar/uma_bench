@@ -74,7 +74,9 @@ def cache_results(folder, machine):
       last cache of the device;
     - found in the latency, the last one of a GPU, or one more than a CPU has, may be a system cache if the bandwidth hardly
       falls after it. If it does not fall at all, it is no cache: the latency also grows with the translation of addresses.
-      And a single type of cores is not enough: a system cache is behind all of them.
+      And a single type of cores is not enough: a system cache is behind all of them;
+    - found in the latency, the last one of cores for which the firmware lists no L3 is the L3 of the others if it is as
+      large (the E-cores of the CIX P1, which have no L2).
     What remains there may be a system cache. There is only one in a machine: if the sizes do not agree, the clearest
     fall is kept. Each line of cache_possible.csv gets a "verdict".
     """
@@ -95,12 +97,18 @@ def cache_results(folder, machine):
             dram = [c for c in rows(folder, "cache_curves.csv") if c["device"] == device][-1]
             has = 1 if device == "gpu" else 3 if any(cpus & set(c["cpus"]) for c in machine["l3"]) else 2
             step = {**mine[-1], **{f"dram_{op}_bytes_per_s": dram[f"{op}_bytes_per_s"] for op in ("read", "write")}}
-            if len(mine) > has and fall(step) <= OWN_CACHE:
+            later = any(s["device"] == device for s in steps)  # one more step after it: this one is a cache of the device
+            if len(mine) > has and fall(step) <= OWN_CACHE and not later:
                 mine.pop()
                 if fall(step) > 1.05:
                     steps.append(step)
         if mine[-1]["size"] == "found" and any(cpus & set(c["cpus"]) for c in machine["l3"]):
             mine[-1]["level"] = "L3"
+    last = {d: mine[-1] for d, mine in levels.items() if d != "gpu" and mine and mine[-1]["size"] == "latency"}
+    with_l3 = {d for d in last if any(kinds.get(d.split()[-1].split(":")[0], set()) & set(c["cpus"]) for c in machine["l3"])}
+    for device in last.keys() - with_l3:
+        if any(last[d]["level"] == "L3" and 0.5 <= last[device]["bytes"] / last[d]["bytes"] <= 2 for d in with_l3):
+            last[device]["level"] = "L3"
     for step in steps:
         if fall(step) > OWN_CACHE:
             mine = levels.setdefault(step["device"], [])

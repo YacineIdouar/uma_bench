@@ -20,7 +20,7 @@ namespace uma_bench
 namespace
 {
 constexpr size_t smallest = 2048; // bytes of the first window
-constexpr double warm_up = 0.3;   // seconds, for the clocks of the GPU
+constexpr double warm_up = 0.3;   // seconds, for the clocks
 
 // 1, 1.5, 2, 3, 4, 6... times the smallest: caches have such sizes.
 std::vector<size_t>
@@ -74,13 +74,15 @@ chase(const std::vector<int>& cpus, const std::vector<size_t>& sizes, const doub
             for (size_t s = 0; s < sizes.size() && !stop; s++)
             {
                 const size_t links = sizes[s] / link_size;
-                const std::vector<uint32_t> next = random_cycle(links);
-                for (size_t i = 0; i < links; i++)
-                    *(char**)(data + i * link_size) = data + next[i] * link_size;
-                meet(2 * s); // then one turn: the caches hold what they can
-                char* p = follow(data, (links + 15) / 16 * 16);
-                meet(2 * s + 1);
+                write_chain(data, links);
+                meet(2 * s);
                 constexpr size_t chunk = 4096;
+                // One turn: the caches hold what they can. Then half of the next one: its first links may be, by chance, the
+                // last ones of the turn before, which even a small cache still holds.
+                char* p = follow(data, (links * 3 / 2 + 15) / 16 * 16);
+                for (const double begin = now_s(); s == 0 && now_s() < begin + warm_up;) // the clock rises with the work
+                    p = follow(p, chunk);
+                meet(2 * s + 1);
                 const double start = now_s();
                 double now = start;
                 size_t steps = 0;
@@ -131,13 +133,15 @@ find_latency_levels(const std::vector<Cache_latency::Point>& one, const std::vec
 {
     constexpr double flat = 1.3; // the latency of a level stays within this ratio, over a doubling of the window at least
     constexpr double same = 1.3; // two flat parts closer than this are one level
-    // A window 1.5 times larger than a cache misses it at least 58% of the time, even when the cache replaces its lines at
-    // random; one that just fits should always hit, but other programs also use the cache.
-    constexpr double missed = 0.55;
+    // The order changes at each turn. A window 1.5 times larger than a cache then misses it 70% of the time if the cache
+    // drops its oldest lines, 58% if it drops them at random. A window 1.33 times larger: 60% and 45%. One that just fits
+    // should always hit, but other programs also use the cache.
+    constexpr double missed = 0.5;
     const std::vector<double> ns = without_bursts(one), ns_all = without_bursts(all);
     const size_t n = one.size();
     std::vector<double> flats; // latencies
     std::vector<size_t> ends;  // last window of each of these flat parts
+    double last_of_flat = 0.;
     bool to_the_end = false;
     for (size_t i = 0; i < n;)
     {
@@ -156,11 +160,13 @@ find_latency_levels(const std::vector<Cache_latency::Point>& one, const std::vec
             ends.push_back(0);
         }
         ends.back() = one[last].window;
+        last_of_flat = ns[last];
         to_the_end = last + 1 == n;
         i = last + 1;
     }
-    // the windows may stop before the latency of the DRAM is steady
-    if (!flats.empty() && !to_the_end && ns.back() >= same * flats.back()) flats.push_back(ns.back());
+    // The windows may stop before the latency of the DRAM is steady. A slow rise is not the end of a cache: it comes from the
+    // translation of the addresses.
+    if (!flats.empty() && !to_the_end && ns.back() >= same * last_of_flat) flats.push_back(ns.back());
     if (flats.size() < 2) return {};
 
     const auto end = [](const std::vector<Cache_latency::Point>& points, const std::vector<double>& v, const double limit)
@@ -317,10 +323,8 @@ measure_cache_latency(const Topology& topology, Gpu* const gpu, const Latency_op
     result.points = rounds[0];
     for (size_t i = 0; i < result.points.size(); i++)
     {
-        std::vector<double> values;
-        for (const auto& r : rounds)
-            values.push_back(r[i].ns);
-        result.points[i].ns = median(values);
+        for (const auto& r : rounds) // the other programs only add time
+            result.points[i].ns = std::min(result.points[i].ns, r[i].ns);
     }
     const auto of = [&](const std::string& device)
     {

@@ -188,6 +188,9 @@ noisy to tell: measure again on a quiet machine, do not guess.
 Each read gives the place of the next one, at random in a window. The processor can neither guess it nor do several reads at the
 same time, so the time of a read is the latency. It jumps when the window no longer fits in a cache.
 
+- **Another order at each turn** (`write_chain()`), against the prefetchers that remember an order: see below.
+- **The clock first:** each core works for 0.3 s before the first measure. Without that, the CIX P1 was still at 800 MHz in the
+  smallest windows, and its L1 seemed three times slower.
 - **One core, then all of them.** If each core has less of a cache when they all work, they share it. This matters: the CIX P1
   says that all its cores share one L2.
 - **The end of a cache** (`find_latency_levels()`) is where about half of the reads miss it. The windows are 1, 1.5, 2, 3, 4... KB, so
@@ -195,24 +198,67 @@ same time, so the time of a read is the latency. It jumps when the window no lon
 - **When:** in `uma-bench caches`, only where a size is unknown: always on the GPU, and on a type of cores if one of its caches has no
   declared size. If only the L3 has none, the declared L1 and L2 are kept. `--latency` does it everywhere, to compare. The bandwidths
   are saved before, so a driver that fails here does not lose them.
-- **Check on the laptop**, as if nothing were declared (three rounds). L1 and L2 are right, the L3 depends on what else uses it:
+- **Check on the laptop**, as if nothing were declared (three rounds). L1 and L2 are right. The L3 is found too small when other
+  programs use a part of it:
 
 | | L1 | L2 | L3 | DRAM | Really |
 |---|---|---|---|---|---|
-| P-core | 48 KB, 1.1 ns | 2 MB, 3.7 ns, one per core | 24 MB, 18 ns | 127 ns | 48 KB, 2 MB, 24 MB |
-| E-core | 32 KB, 1.1 ns | 2 MB, 6.6 ns, for 4 cores | 16 MB, 23 ns | 129 ns | 32 KB, 2 MB for 4 cores, 24 MB |
-| Low-power E-core | 32 KB, 1.2 ns | 2 MB, 8.1 ns, for 2 cores | none | 156 ns | 32 KB, 2 MB for 2 cores |
+| P-core | 48 KB, 1.1 ns | 2 MB, 3.5 ns, one per core | 16 MB, 16 ns | 128 ns | 48 KB, 2 MB, 24 MB |
+| E-core | 32 KB, 0.8 ns | 2 MB, 4.5 ns, for 4 cores | 16 MB, 17 ns | 112 ns | 32 KB, 2 MB for 4 cores, 24 MB |
+| Low-power E-core | 32 KB, 1.2 ns | 2 MB, 8.0 ns, for 2 cores | none | 156 ns | 32 KB, 2 MB for 2 cores |
 | GPU | 128 KB, 82 ns | 4 MB, 138 ns | | 318 ns | not declared |
 
 - **Other causes of a jump:** the translation of the addresses, when Linux gives no huge pages. If the bandwidth does not fall after
   the last level, the report does not count this level as a cache.
 - **Do not read the latencies of a GPU as those of a program:** a single thread runs, and the clock may not be the highest.
 
+##### Why the order changes at each turn: the prefetcher
+
+A prefetcher loads data in a cache before the program asks for it. The program then waits less, and the sweep no longer measures
+the cache, but the prefetcher. There are two kinds to avoid:
+
+- **Those that look for a regular step** (the next line, one line out of four...). A random order is enough: there is no step to find.
+- **Those that remember** (temporal prefetchers). They write down which miss followed which one. When the same address misses again,
+  they load what came next the last time. A random order does not stop them if it comes back: they learn it in the first turn and
+  replay it in the next ones. Arm has had one in its large cores since the Cortex-X1 and A78, which keeps its notes in the L2
+  ([Triangel, 2024](https://arxiv.org/abs/2406.10627)).
+
+**What it did.** The first version of the sweep went through the window in a random order, but the same one at each turn. On the
+CIX P1, one core alone:
+
+| Window | P-core (Cortex-A720) | E-core (Cortex-A520) | |
+|---|---|---|---|
+| 512 KB | 3.8 ns | 39 ns | Fits in the L2 of the P-core. The E-core has no L2 that the sweep can see |
+| 1 MB | 25 ns | 39 ns | No longer fits: the reads go to the L3 |
+| 1.5 MB | **4.4 ns** | 39 ns | More data, but six times faster: a cache cannot do that |
+| 4 MB | 5.6 ns | 39 ns | |
+
+The analysis took the 25 ns for the noise of another program, as a latency cannot fall when the window grows. It then missed the end
+of the L2 on three of the four types of A720 cores (1.5 to 6 MB instead of about 512 KB), and the figure showed an L3 of 64 MB. That the A720 has this prefetcher is very likely, but no document
+that we found says so.
+
+**What the sweep does now.** Each turn still reads every line once, so a cache has as much to hold, but in another order. What a
+prefetcher learned in one turn is wrong in the next one. With five lines:
+
+| | Turn 1 | Turn 2 | Turn 3 |
+|---|---|---|---|
+| Before | 0 3 1 4 2 | 0 3 1 4 2 | 0 3 1 4 2 |
+| Now | 0 3 1 4 2 | 0 2 4 1 3 | 0 4 3 2 1 |
+
+- **Eight orders, then the first one again.** A line of 64 bytes has room for eight addresses: the word *k* of each line gives the next
+  line in the order *k*. Everything is written before the measure, so a read costs the same as before.
+- **Two orders above 16 MB:** one turn is then longer than the measure.
+- **The measure begins in the middle of a turn.** The first lines of an order may be, by chance, the last ones of the order before. Even
+  a cache that is too small still holds them, and would seem larger.
+- **The orders are the same in each run:** the random numbers always start from the same seed.
+- **Still to check:** the new sweep has not run on the CIX P1 yet. 1.5 MB must no longer be faster than 1 MB there.
+- **The GPU keeps a single order:** the two GPUs measured so far (Intel laptop, CIX P1) show no such fall.
+
 | Option (`Latency_options`) | Default | Meaning |
 |---|---|---|
 | `everywhere` | No | Also on the cores whose caches are declared |
-| `seconds` | 0.005 s | Length of each measure on the CPU, after one turn of the window |
-| `rounds` | 3 | How many times everything is measured. The median is kept |
+| `seconds` | 0.005 s | Length of each measure on the CPU, after one turn and a half of the window |
+| `rounds` | 3 | How many times everything is measured. The fastest is kept: other programs only add time |
 | `largest` | 128 MB | Largest window |
 
 | Option (`Cache_options`) | Default | Meaning |
