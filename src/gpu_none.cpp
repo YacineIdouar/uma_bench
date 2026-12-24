@@ -65,6 +65,12 @@ Gpu::latency(size_t)
     return {};
 }
 
+std::optional<double>
+Gpu::message_time()
+{
+    return {};
+}
+
 void
 Gpu::set_compute_iterations(uint32_t)
 {

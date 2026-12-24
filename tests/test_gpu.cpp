@@ -76,6 +76,31 @@ main()
         if (gpu.memory_type().host_visible) CHECK(gpu.verify()); // the chain is gone, the data of the other kernels is back
         CHECK(gpu.run(Gpu_op::READ, 2).bytes == 2. * (double)gpu.bytes());
     }
+    {
+        step("messages (message.comp)");
+        bool answered = false;
+        for (const auto& type : chosen->memory_types)
+        {
+            if (!type.usable) continue;
+            Gpu_options small;
+            small.bytes = 1u << 20;
+            small.parts = 1;
+            small.memory_type = type.index;
+            try
+            {
+                Gpu gpu(*chosen, small);
+                const auto seconds = gpu.message_time();
+                step((type.name() + (seconds ? ": answers" : ": no answer")).c_str());
+                CHECK(!seconds || (type.host_visible && type.host_coherent && *seconds > 1e-9 && *seconds < 1e-3));
+                if (type.host_visible) CHECK(gpu.verify()); // also after a kernel that gave up
+                answered = answered || seconds;
+            }
+            catch (const std::invalid_argument&) // some memories are not for buffers
+            {
+            }
+        }
+        if (!answered) step("no memory for messages on this GPU: not an error, Vulkan does not promise any");
+    }
     for (const auto& type : chosen->memory_types)
     {
         Gpu_options small;

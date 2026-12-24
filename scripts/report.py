@@ -8,6 +8,7 @@ PDF, for LaTeX. Benchmarks that were not run are left out.
 """
 import csv
 import json
+import math
 import pathlib
 import statistics
 import sys
@@ -19,7 +20,9 @@ GPU_LINE = "#578a00"  # the same green, darker: thin lines on white
 # a time, from short to long: always darker, also in black and white; neither the blue of the CPU nor the green of the GPU
 HEAT = ["#fff8dc", "#fee6a0", "#fdc967", "#fb9f3f", "#ee6c2b", "#cf3a26", "#9c1a2e", "#5e0f2e"]
 KINDS = {"all": "all the cores"}  # the others: P-cores, E-cores, LPE-cores...
-SYSTEM_CACHES = {"M1 Ultra": 96 * 2**20, "Ultra 7 256V": 8 * 2**20}  # published sizes: used instead of the estimate
+# published sizes: used instead of the estimate
+SYSTEM_CACHES = {"M1 Ultra": 96 * 2**20, "Ultra 7 256V": 8 * 2**20, "AGX Orin": 4 * 2**20}
+GPU_IN_L3 = ("CIX P1",)  # the GPU uses the L3 of the CPU. Nothing declares it: deduced from the measures, see FUNCTIONS.md
 PEAKS = {"BC-250": 448e9}  # bytes per second. Published too, for the memories whose speed the firmware does not declare
 OWN_CACHE = 2.5  # times. A system cache is little faster than the DRAM: after a larger fall, it was a cache of the device itself
 
@@ -76,6 +79,24 @@ def fall(step):  # of the bandwidth, in times, for a line of cache_possible.csv
     return max(step[f"{op}_bytes_per_s"] / step[f"dram_{op}_bytes_per_s"] for op in ("read", "write"))
 
 
+def l3_of_gpu(folder, before, l3):
+    """The L3 of the CPU as one more level of the GPU, measured like the others: in a window between 'before', the size of the
+    last cache of the GPU, and 'l3'. "ns" is the latency in HOST_CACHED memory, if 'uma-bench memory' has run: in the usual
+    memory, the latency does not show this cache."""
+    def middle(windows):
+        return min(windows, key=lambda w: abs(math.log(w * w / (before * l3))))
+
+    points = {r["window_bytes"]: r for r in rows(folder, "cache_curves.csv") if r["device"] == "gpu"}
+    window = middle(points)
+    cached = next((t["memory"] for t in rows(folder, "memory_types.csv") if "HOST_CACHED" in t["flags"]), None)
+    times = {}
+    for r in rows(folder, "memory_latency.csv"):
+        if r["memory"] == cached:
+            times.setdefault(r["window_bytes"], []).append(r["ns"])
+    return {**points[window], "level": "L3", "size": "latency", "bytes": l3, "threads": 0, "shared": True,
+            "ns": statistics.median(times[middle(times)]) if times else None}
+
+
 def cache_results(folder, machine):
     """The lines of cache_levels.csv and of cache_possible.csv, and the system cache (SLC) as one more level, or None.
 
@@ -88,9 +109,11 @@ def cache_results(folder, machine):
     - found in the latency, the last one of cores for which the firmware lists no L3 is the L3 of the others if it is as
       large (the E-cores of the CIX P1, which have no L2).
     - found in the latency of a GPU, a level with the bandwidth of the next one and almost its latency is a part of it.
-    What remains there may be a system cache. There is only one in a machine: if the sizes do not agree, the clearest
-    fall is kept. If its size is published (SYSTEM_CACHES), it is this one, and only a step near this size can be its end:
-    without such a step, it was not measured, and has no "device". Each line of cache_possible.csv gets a "verdict".
+    What remains there may be a system cache, unless it is as large as the L3 of the CPU: this is then the same cache, or no
+    cache at all, but nothing shows two of them (GPU_IN_L3: the same one, so a level of the GPU too). There is only one
+    system cache in a machine: if the sizes do not agree, the clearest fall is kept. If its size is published
+    (SYSTEM_CACHES), it is this one, and only a step near this size can be its end: without such a step, it was not
+    measured, and has no "device". Each line of cache_possible.csv gets a "verdict".
     """
     levels, steps = grouped(rows(folder, "cache_levels.csv"), "device"), rows(folder, "cache_possible.csv")
     kinds = {k["name"]: set(k["cpus"]) for k in machine["core_kinds"]}
@@ -144,6 +167,13 @@ def cache_results(folder, machine):
     for step in steps:
         if size and "verdict" not in step and not 0.5 <= step["bytes"] / size <= 2:
             step["verdict"] = f"not the system cache: it has {size_text(size)} in the specifications"
+    l3 = max((c["bytes"] for d, mine in levels.items() for c in mine if d != "gpu" and c["level"] == "L3"), default=0)
+    for step in steps:
+        if not size and l3 and "verdict" not in step and 0.5 <= step["bytes"] / l3 <= 2:
+            step["verdict"] = "not a second cache: it is as large as the L3 of the CPU"
+            if step["device"] == "gpu" and any(name in machine["cpu_model"] for name in GPU_IN_L3):
+                step["verdict"] = "the L3 of the CPU, which the GPU uses too"
+                levels["gpu"].append(l3_of_gpu(folder, levels["gpu"][-1]["bytes"], l3))
     others = [s for s in steps if "verdict" not in s]
     best = max(others, key=fall, default=None)
     for step in others:
@@ -220,28 +250,29 @@ def save(plt, fig, path):
 
 
 # ------------------------------------------------------------------------------------------------------------- figures
-def neighbours_figure(plt, folder, pairs, machine):
+def neighbours_figure(plt, folder, pairs, machine, gpu):
     """The whole matrix. Each pair is measured once, so its two halves are the same. The threads of a core are next to each
-    other."""
-    from matplotlib.colors import LinearSegmentedColormap
+    other. The GPU, if it was measured, comes last. It is much further: the colours then follow a log scale."""
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm, Normalize
+    from matplotlib.ticker import FuncFormatter, LogLocator, NullLocator
     from matplotlib.transforms import offset_copy
     from numpy.ma import masked_invalid
 
     kinds = machine["core_kinds"]
-    groups = [[cpu for core in machine["cores"] for cpu in core if cpu in k["cpus"]] for k in kinds]
+    groups = [[cpu for core in machine["cores"] for cpu in core if cpu in k["cpus"]] for k in kinds] + ([["GPU"]] if gpu else [])
     order = [cpu for g in groups for cpu in g]
     at, n = {c: i for i, c in enumerate(order)}, len(order)
     grid = [[float("nan")] * n for _ in order]
-    for p in pairs:
-        a, b = at[int(p["cpu_a"])], at[int(p["cpu_b"])]
-        grid[a][b] = grid[b][a] = p["ns"]
-    top = max(p["ns"] for p in pairs)
+    times = [(int(p["cpu_a"]), int(p["cpu_b"]), p["ns"]) for p in pairs] + [(int(p["cpu"]), "GPU", p["ns"]) for p in gpu]
+    for a, b, ns in times:
+        grid[at[a]][at[b]] = grid[at[b]][at[a]] = ns
+    low, top = min(ns for _, _, ns in times), max(ns for _, _, ns in times)
     side = min(5.6, 0.235 * n + 0.2)
     fig, ax = plt.subplots(figsize=(side, side))
     edges = [i - 0.5 for i in range(n + 1)]
     # shapes, and not an image; each one has an edge of its color: without it, many viewers show white lines between them
-    image = ax.pcolormesh(edges, edges, masked_invalid(grid), cmap=LinearSegmentedColormap.from_list("heat", HEAT), vmin=0,
-                          vmax=top, edgecolors="face", linewidth=0.2)
+    image = ax.pcolormesh(edges, edges, masked_invalid(grid), cmap=LinearSegmentedColormap.from_list("heat", HEAT),
+                          norm=LogNorm(low, top) if gpu else Normalize(0, top), edgecolors="face", linewidth=0.2)
     ax.set_aspect("equal")
     if n <= 32:
         for y, line in enumerate(grid):
@@ -249,13 +280,14 @@ def neighbours_figure(plt, folder, pairs, machine):
                 if ns == ns:
                     ax.text(x, y, f"{ns:.0f}", ha="center", va="center", fontsize=min(6, 130 / n),
                             color=max((INK, SURFACE), key=lambda ink: contrast(ink, image.cmap(image.norm(ns)))))
-    ax.set_xticks(range(n), order, fontsize=6)
-    ax.set_yticks(range(n), order, fontsize=6)
+    ticks = ["" if cpu == "GPU" else cpu for cpu in order]  # its name is under the bracket
+    ax.set_xticks(range(n), ticks, fontsize=6)
+    ax.set_yticks(range(n), ticks, fontsize=6)
     ax.tick_params(length=0, pad=2)
     ax.grid(False)
     for spine in ax.spines.values():
         spine.set_visible(False)
-    names = [device_name(f"cpu {k['name']}:0", len(kinds) == 1) for k in kinds]
+    names = [device_name(f"cpu {k['name']}:0", len(kinds) == 1) for k in kinds] + (["GPU"] if gpu else [])
     if any(0.058 * len(name) > side * 0.77 / n * len(g) for name, g in zip(names, groups)):  # too long for their brackets
         names = [name.replace("-cores", "") for name in names]
     below = offset_copy(ax.get_xaxis_transform(), fig, 0, -11, units="points")
@@ -281,6 +313,10 @@ def neighbours_figure(plt, folder, pairs, machine):
     bar.outline.set_visible(False)
     bar.solids.set(edgecolor="face", linewidth=0.2, rasterized=False)
     bar.ax.set_title("ns", pad=4)
+    if gpu:
+        bar.ax.yaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
+        bar.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        bar.ax.yaxis.set_minor_locator(NullLocator())
     save(plt, fig, folder / "neighbours.svg")
 
 
@@ -481,15 +517,23 @@ def main():
         for p in pairs:
             a, b = sorted((int(p["cpu_a"]), int(p["cpu_b"])), key=lambda c: order.index(kind_of[c]))
             groups.setdefault((f"{kind_of[a]}-{kind_of[b]}", shared(a, b)), []).append(p["ns"])
-        out += ["## B0: cache line between two CPUs", ""]
+        gpu = rows(folder, "neighbours_gpu.csv")
+        for p in gpu:
+            groups.setdefault((f"{kind_of[int(p['cpu'])]}-GPU", "a message in the memory"), []).append(p["ns"])
+        out += ["## B0: cache line between two CPUs" + (", and with the GPU" if gpu else ""), ""]
         out += table(["Cores", "In common", "Pairs", "Median, ns", "Range, ns"],
                      [[k, s, len(v), f"{statistics.median(v):.0f}", f"{min(v):.0f} to {max(v):.0f}"]
                       for (k, s), v in groups.items()])
+        if gpu:
+            out += [f"GPU: messages between a CPU and one thread of a kernel that runs all along, in memory {gpu[0]['memory']:.0f} "
+                    f"({gpu[0]['flags'].replace('|', ', ')}), the one where it is the fastest. The time contains the wait of the "
+                    "GPU between two looks at the memory.", ""]
         if plt:
-            neighbours_figure(plt, folder, pairs, machine)
+            neighbours_figure(plt, folder, pairs, machine, gpu)
             out += ["![Cache line latency](neighbours.svg)", "",
                     "*Time for a cache line to go from one CPU to another. Each pair is measured once, so the two halves are the "
-                    "same. The brackets are the types of cores.*", ""]
+                    "same. The brackets are the types of cores." +
+                    (" The colours follow a log scale." if gpu else "") + "*", ""]
 
     checks = rows(folder, "counters.csv")
     if checks:

@@ -117,8 +117,9 @@ def read_parts(info, alone, levels, shared):
                           mine))
     chip = next((g for g in info["gpus"] if g["integrated"]), None)
     if chip:
-        parts.append(Part("GPU", clock_text(settings, "gpu", "mhz"), GPU, GPU_LINE, dram=alone.get("gpu"),
-                          levels=levels.get("gpu", ())))
+        mine = levels.get("gpu", ())
+        parts.append(Part("GPU", clock_text(settings, "gpu", "mhz"), GPU, GPU_LINE, dram=alone.get("gpu"), levels=mine,
+                          l3s=[0] if any(level.get("shared") for level in mine) else ()))
     return parts, chip
 
 
@@ -136,6 +137,7 @@ def add_latencies(folder, parts, info, system):
                 near = min(sizes, key=lambda name: abs(math.log(sizes[name] / level["bytes"])))
                 if 0.5 <= sizes[near] / level["bytes"] <= 2:
                     part.ns.setdefault(near, level["ns"])
+        part.ns.update({name: level["ns"] for name, level in part.levels.items() if level.get("ns")})
 
 
 def place(parts):
@@ -209,7 +211,9 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right, system, latency):
             seen = [p.levels["L3"] for p in parts if i in p.l3s and "L3" in p.levels]
             found = [max(c["bytes"] for c in seen)] if seen and seen[0]["size"] == "latency" else \
                 [c["bytes"] * c["threads"] for c in seen]
-            box(min(columns), tops["L3"], max(columns) + cell - min(columns), CACHE_H, CPU_CACHE, CPU,
+            gpu = next((p for p in parts if i in p.l3s and not p.groups), None)
+            end = gpu.x + gpu.width if gpu else max(columns) + cell
+            box(min(columns), tops["L3"], end - min(columns), CACHE_H, *((MEMORY, MUTED) if gpu else (CPU_CACHE, CPU)),
                 size_text(cache["bytes"] or min(found, default=0), not cache["bytes"]), bool(cache["bytes"]))
 
     for p in parts:
@@ -230,7 +234,7 @@ def draw_hierarchy(ax, parts, info, chip, l1, cell, right, system, latency):
                 box(xs[0], tops["L2"], cell * len(cores), CACHE_H, CPU_CACHE, p.line,
                     size_text(l2 or p.levels.get("L2", {}).get("bytes"), not l2), bool(l2))
         for n in names:
-            if n == "SLC" or (p.groups and (n == "L1" or (n == "L2" and not p.no_l2) or (n == "L3" and p.l3s))):
+            if n == "SLC" or (n == "L3" and p.l3s) or (p.groups and (n == "L1" or (n == "L2" and not p.no_l2))):
                 bottoms.append((n, tops[n] + CACHE_H))
             elif not p.groups and n in p.levels:
                 box(p.x, tops[n], p.width, CACHE_H, GPU_CACHE, p.line, size_text(p.levels[n]["bytes"], True))
@@ -327,7 +331,7 @@ def caption(info, parts, chip, mixes, measured, system, latency):
             by_latency = any(level["size"] == "latency" for p in parts for level in p.levels.values())
             text.append(f"~: size estimated from where the {'latency grows' if by_latency else 'bandwidth falls'}.")
     if system and not system["device"]:
-        text.append("SLC: the system cache, with its published size. No step of the curves is near this size: it was not measured.")
+        text.append("SLC: the system cache, with its published size. The search for hidden caches did not find it: its bandwidth is not given.")
     elif system:
         who = seen_by(system, info)
         if system["size"] == "published":
@@ -344,7 +348,12 @@ def caption(info, parts, chip, mixes, measured, system, latency):
         text.append("The peak of the DRAM is the published one: the firmware does not declare it.")
     if any(p.dram for p in parts) and not latency:
         text.append("Bandwidths are those of the program: the DRAM may move more, as a CPU may read a line before writing it.")
-    if chip and info["l3"]:
+    shared = next((p.levels["L3"] for p in parts if not p.groups and p.l3s), None)
+    if shared:
+        text.append("Nothing declares that the GPU uses the L3 of the CPU: this is deduced from its bandwidth and its latency, which "
+                    "change near the size of the L3." + (" Its latency there is the one in HOST_CACHED memory: in the usual "
+                    "memory, used for the rest of the figure, it does not show this cache." if latency and shared["ns"] else ""))
+    elif chip and info["l3"]:
         text.append("Whether the GPU uses the L3 was not measured.")
     others = [plain(g["name"]) for g in info["gpus"] if g is not chip]
     if others:

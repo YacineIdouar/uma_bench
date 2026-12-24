@@ -195,6 +195,27 @@ struct Session
                         g.min_ns, g.median_ns, g.max_ns);
         for (const auto& s : n.surprises)
             std::printf("  unexpected: %s\n", s.c_str());
+
+        if (!chosen) return;
+        const Gpu_neighbours g = measure_gpu_neighbours(topology, *chosen, progress);
+        g.save(dir);
+        std::printf("\nMessage between a CPU and a thread of the GPU, ns\n");
+        if (g.rows.empty())
+        {
+            std::printf("  not measured: in no memory do the CPU and a running kernel see what the other one writes\n");
+            return;
+        }
+        std::printf("  in memory %d, %s\n  %-8s %8s %8s %8s\n", g.memory.index, g.memory.name().c_str(), "cores", "min",
+                    "median", "max");
+        for (const auto& k : topology.kinds())
+        {
+            std::vector<double> ns;
+            for (const auto& r : g.rows)
+                if (std::count(k.cpus.begin(), k.cpus.end(), r.cpu)) ns.push_back(r.ns);
+            if (!ns.empty())
+                std::printf("  %-8s %8.1f %8.1f %8.1f\n", (k.name + "-GPU").c_str(), quantile(ns, 0.), median(ns),
+                            quantile(ns, 1.));
+        }
     }
 
     void counters()

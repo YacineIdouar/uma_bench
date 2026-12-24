@@ -69,6 +69,24 @@ measure_neighbours(const Topology& topology, const Progress& progress = {});
 UMA_BENCH_EXPORT Neighbours
 analyse_neighbours(const Topology& topology, std::vector<Neighbour_pair> pairs);
 
+struct Gpu_neighbours
+{
+    struct Row
+    {
+        int cpu = 0;    // Linux number
+        double ns = 0.; // for a message to go from this CPU to a thread of the GPU, or back
+    };
+    Gpu_memory_type memory; // where the messages are
+    std::vector<Row> rows;  // empty: in no memory do the CPU and a running kernel see what the other one writes
+
+    UMA_BENCH_EXPORT void save(const std::string& dir) const; // neighbours_gpu.csv
+};
+
+// The same with the GPU: each CPU exchanges messages with a thread of the GPU, see Gpu::message_time(). In the memory where
+// it is the fastest.
+UMA_BENCH_EXPORT Gpu_neighbours
+measure_gpu_neighbours(const Topology& topology, const Gpu_info& gpu, const Progress& progress = {});
+
 // ------------------------------------------------------------------------------- B1: do the DRAM counters tell the truth?
 struct Counter_check_options
 {

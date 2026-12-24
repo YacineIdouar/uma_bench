@@ -18,6 +18,7 @@ The library has two layers:
 |---|---|
 | Know if the machine is quiet enough to measure | `measure_background()` |
 | Know which cores are really close to each other | `measure_neighbours()` (B0) |
+| Know how long a message takes between a core and the GPU | `measure_gpu_neighbours()` (B0) |
 | Know if the DRAM counters can be trusted | `check_counters()` (B1) |
 | Know how long to warm up before measuring | `measure_settling()` (B2) |
 | Know how fast each side reads and writes, alone and together | `measure_bandwidth()` (B3) |
@@ -64,6 +65,25 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `
 - **It is not the latency of the L2.** For a buffer too large for the L1 (32 KB), sharing the L2 is 4 to 8 times faster.
 
 `analyse_neighbours()` does the grouping alone, on times you already have. Use it to study saved results on another computer.
+
+#### And with the GPU? `measure_gpu_neighbours()`
+
+- **Does:** a kernel with a single thread runs on the GPU. Each CPU, one after the other, exchanges messages with it. The result is
+  half a round trip, in ns. The launch of the kernel does not count: it is already running. It adds a GPU line to
+  `neighbours.svg`, whose colours then follow a log scale.
+- **Two places, not one:** the CPU writes its messages in one line and the GPU answers in another, 256 bytes further. Between two
+  CPUs, a single line goes back and forth. A GPU that writes back an old copy of a line could otherwise erase a message.
+- **It contains the wait of the GPU** between two looks at the memory, as a GPU reads slowly. It is the time to react to a
+  message, not only the time for the data to move.
+- **The kind of memory matters:** Vulkan does not promise that a running kernel sees what the CPU writes. Some GPUs keep the old
+  value in their caches. All the kinds of memory that the CPU can write without a flush are tried, and the fastest one that works
+  is used: it is in `neighbours_gpu.csv`. If none works, the file is empty and the figure has no GPU. The kernel gives up by
+  itself, in less than a second.
+- **On the laptop** (Core Ultra 7 165H, 24 December 2026): 343 ns with a P-core or an E-core, 365 ns with an LPE-core. Between two
+  cores, it is 15 to 98 ns. `HOST_CACHED` memory is a little slower, 385 ns. The NVIDIA GPU of this laptop does not see the
+  messages in the memory of the CPU, only in its own (about 660 ns): a Jetson may have the same problem, not tested yet.
+- **Run it twice.** In another run on the laptop, started 50 s after the machine, the E-cores took 604 ns and not 343. The lines
+  between the E-cores and the LPE-cores took twice as long too (180 ns and not 84). The P-cores had not changed (347 ns).
 
 ### 2.3 `check_counters()`: B1, do the DRAM counters tell the truth?
 
@@ -177,16 +197,19 @@ noisy to tell: measure again on a quiet machine, do not guess.
   - **In the figures and in the report**, the step is called `SLC` if the bandwidth falls less than 2.5 times. After a larger fall, it
     was the last cache of the device itself (the 2 MB of the GPU of the Ryzen AI 9 HX 370, 16 times faster than the DRAM). If the
     devices do not agree on the size, the clearest fall is kept. A published size (`SYSTEM_CACHES` in `scripts/report.py`) always
-    replaces the estimate, and a step far from it is not the SLC. On the seven machines of `results/`, three have an SLC in the figures:
+    replaces the estimate, and a step far from it is not the SLC. A step as large as the L3 of the CPU is not a second cache
+    either. On the seven machines measured, three have an SLC in the figures: the M1 Ultra, the 256V and the Orin.
 
     | | Seen by | Size found | Read before / after | Write before / after | Is it one? |
     |---|---|---|---|---|---|
     | M1 Ultra | The E-cores | ~112 MB | 85 / 72 GB/s | 79 / 61 GB/s | Yes: 96 MB in the published specifications. The figures use this size |
     | Core Ultra 7 256V | Nothing near 8 MB | ~24 MB (LPE-cores), ~96 MB (P-cores) | 57 / 50, 119 / 96 GB/s | 46 / 33, 46 / 40 GB/s | These steps are not: the published size is 8 MB. The figures show it without a measure |
-    | CIX P1 | The GPU | ~16 MB | 82 / 54 GB/s | 59 / 39 GB/s | Not confirmed, and doubtful: the bandwidth falls slowly, without a clear step, the latency of the GPU shows no cache after its L2, and no specification that we found has an SLC |
+    | CIX P1 | The GPU | ~16 MB | 82 / 54 GB/s | 59 / 39 GB/s | No: it is as large as the L3 of the CPU (~16 MB found, 12 MB published), and one core finds a single cache there, then the DRAM. Radxa, which sells boards with this chip, calls this L3 the "System Cache". The GPU very probably uses it too: from 3 to 16 MB, its latency is 150 ns shorter in `HOST_CACHED` memory than in the usual one, which is what the CPU gains there (187 ns in the DRAM, 35 in the L3), and the two are almost the same in 64 MB. The translation of addresses should be the same for both, so it is a cache. The figures draw this L3 as shared with the GPU (`GPU_IN_L3` in `scripts/report.py`) |
+    | Jetson AGX Orin | Not found by the search, but visible in the curve of one core | | 28 GB/s in 4 MB / 10 in the DRAM | 29 / 20 GB/s | Yes: 4 MB in the slides of NVIDIA (Hot Chips 2022). The figures use this size, without a measure. The latency of the GPU shows no cache after its own L2, of 4 MB too |
 
   - **It misses** a cache less than about 4 times larger than what is above it. All the cores together have large caches, so one
-    core is measured alone too. The 4 MB of a Jetson AGX Orin are too small to be seen like this.
+    core is measured alone too. The 4 MB of a Jetson AGX Orin are missed: the search starts at twice the L3 (2 MB), exactly
+    where this cache ends. From 1.5 times the L3, it would find it.
 
 #### Where do the caches end? `measure_cache_latency()`
 
@@ -328,12 +351,18 @@ A Vulkan driver has several kinds of memory, also when they are all in the same 
 other benchmarks use a single one: `DEVICE_LOCAL`, `HOST_VISIBLE` and `HOST_COHERENT`, without `HOST_CACHED` if possible. This one
 runs the same measures on each kind: the bandwidth alone and with the CPU, the caches of the GPU, and its latency.
 
-- **One kind for each set of flags.** Protected memory, and AMD's own flags (memory that the GPU does not cache), are left out.
+- **One kind for each set of flags,** with those that only one vendor has: `DEVICE_COHERENT_AMD` and `DEVICE_UNCACHED_AMD` (memory
+  that the GPU does not cache, like the fine-grained memory of HIP), and `RDMA_CAPABLE_NV`. Their extension is enabled only for
+  them. Protected memory, and memory that is only for images (`LAZILY_ALLOCATED`), are left out.
 - **The same size everywhere,** set by the smallest heap: a larger memory could seem faster or slower.
 - **The kinds take turns** at each round, and another one begins each time. A chip that heats up slows them all down.
 - **All the rounds are saved,** to compare a difference with the noise. The CPU alone is measured each time too. It does not use
   the memory of the GPU, so its bandwidth must not change: if it does, the machine was not quiet.
 - **What it does not measure:** the CPU never reads or writes the memory of the GPU. That is where `HOST_CACHED` should help.
+- **Memory that the GPU compresses:** on Intel GPUs from Xe2 on (Core Ultra 7 256V), Mesa compresses the kind that is only
+  `DEVICE_LOCAL` (`anv_xe_physical_device_init_memory_types()` in its source). Our data compresses, although no two values are
+  alike: 156 GB/s of reads, for a peak of 136.5 GB/s. It is the bandwidth of the program, not the one of the DRAM. The latency is
+  longer: 804 ns and not 568. The usual memory, which all the other benchmarks use, is not compressed.
 
 On the laptop (Core Ultra 7 165H, 23 December 2026, 3 rounds, with 5 GB/s of traffic from other programs):
 
@@ -344,6 +373,17 @@ On the laptop (Core Ultra 7 165H, 23 December 2026, 3 rounds, with 5 GB/s of tra
 | GPU copies alone | 63.1 GB/s | 63.2 GB/s | 60.2 GB/s |
 | GPU reads while the CPU writes: GPU, CPU | 12.2, 36.9 GB/s | 12.0, 36.9 GB/s | 28.7, 21.9 GB/s |
 | GPU latency in 128 MB | 326 ns | 321 ns | 399 ns |
+
+On the Ryzen AI 9 HX 370 (24 December 2026, 3 rounds, 8 kinds), the memory that the GPU does not cache skips the L2. Reads in 16 KB
+do not change: the first cache still keeps them. In the DRAM, all the kinds have the same bandwidth:
+
+| `DEVICE_LOCAL`, `HOST_VISIBLE`, `HOST_COHERENT` | Usual | + `DEVICE_COHERENT_AMD`, `DEVICE_UNCACHED_AMD` |
+|---|---|---|
+| GPU reads in 16 KB | 5190 GB/s | 5190 GB/s |
+| GPU reads in 1 MB | 1773 GB/s | 98 GB/s |
+| GPU writes in 1 MB | 695 GB/s | 92 GB/s |
+| GPU latency in 1 MB | 102 ns | 411 ns |
+| GPU reads in 128 MB | 97 GB/s | 96 GB/s |
 
 ### 2.7 What does a write really cost?
 
@@ -683,8 +723,8 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 
 | Command | What it runs | Time |
 |---|---|---|
-| `./run.sh` | Builds if needed, then B0 to B3, on every kind of GPU memory | 10 to 12 min |
-| `build/uma-bench inventory` | `save_inventory()`, `verify()`, then B0 | 5 s |
+| `./run.sh` | Builds if needed, then B0 to B3, on every kind of GPU memory | 10 to 12 min, about 4 more on AMD (8 kinds) |
+| `build/uma-bench inventory` | `save_inventory()`, `verify()`, then B0, with the GPU too | 5 to 10 s |
 | `build/uma-bench counters` | `measure_background()`, then B1 | 1 min |
 | `build/uma-bench settle` | `measure_background()`, then B2 | 3 min |
 | `build/uma-bench bandwidth` | `measure_background()`, then B3 | 1 min |

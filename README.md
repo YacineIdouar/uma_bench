@@ -70,7 +70,7 @@ git submodule update --init                  # once after cloning, and after pul
 cmake -B build && cmake --build build -j     # another compiler: cmake -B build -DCMAKE_CXX_COMPILER=clang++
 ctest --test-dir build
 
-./run.sh                                     # builds if needed, then runs B0 to B3 (10 to 12 min)
+./run.sh                                     # builds if needed, then runs B0 to B3 (10 to 12 min, about 4 more on AMD)
 ./run.sh --build build-clang --cxx clang++   # the same, with another build folder and another compiler
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # M1u_architecture.svg for example: caches, memory, bandwidths. Its caption in .txt

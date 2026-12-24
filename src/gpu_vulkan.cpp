@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include "shaders/chase_spv.hpp"
 #include "shaders/compute_spv.hpp"
 #include "shaders/load_spv.hpp"
+#include "shaders/message_spv.hpp"
 #include "shaders/window_spv.hpp"
 #include "uma_bench/results.hpp"
 
@@ -189,10 +191,22 @@ is_usable(const VkPhysicalDevice device)
            compute_family(queue_families(device)) >= 0;
 }
 
+// The message must leave the core now, also from the write buffers of a memory that the CPU does not cache.
+inline void
+push_out()
+{
+#if defined(__aarch64__)
+    asm volatile("dsb st" ::: "memory");
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
 struct Push
 {
-    uint32_t n;          // vec4 to go over
-    uint32_t iterations; // of compute.comp; for window.comp, vec4 that each thread touches; for chase.comp, reads
+    uint32_t n;          // vec4 to go over; for message.comp, where to answer
+    uint32_t iterations; // of compute.comp; for window.comp, vec4 that each thread touches; for chase.comp, reads; for
+                         // message.comp, looks before giving up
     uint32_t base;       // of load.comp: where the part starts, in vec4
 };
 }
@@ -259,6 +273,8 @@ struct Gpu::Impl
     VkPipeline pipelines[4] = {};        // indexed by Gpu_op
     VkPipeline window_pipelines[2] = {}; // READ and WRITE in a window
     VkPipeline chase_pipeline = VK_NULL_HANDLE;
+    VkPipeline message_pipelines[2] = {}; // see OP in message.comp
+    int looks_with = -1;                  // the one of them that works in this memory; -1: not known yet
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
     Slot slots[in_flight];
@@ -274,6 +290,8 @@ struct Gpu::Impl
         for (const auto p : pipelines)
             vkDestroyPipeline(device, p, nullptr);
         for (const auto p : window_pipelines)
+            vkDestroyPipeline(device, p, nullptr);
+        for (const auto p : message_pipelines)
             vkDestroyPipeline(device, p, nullptr);
         vkDestroyPipeline(device, chase_pipeline, nullptr);
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -512,9 +530,9 @@ struct Gpu::Impl
         check(vkCreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout()");
 
         for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
-            pipelines[(size_t)op] = build_pipeline(shaders::load_spv, sizeof(shaders::load_spv), &op);
+            pipelines[(size_t)op] = build_pipeline(shaders::load_spv, sizeof(shaders::load_spv), (uint32_t)op);
         pipelines[(size_t)Gpu_op::COMPUTE] =
-          build_pipeline(shaders::compute_spv, sizeof(shaders::compute_spv), nullptr);
+          build_pipeline(shaders::compute_spv, sizeof(shaders::compute_spv));
     }
 
     // Apart, for the first window only: if a driver fails on this shader, the other loads still work.
@@ -522,18 +540,18 @@ struct Gpu::Impl
     {
         for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE })
             if (!window_pipelines[(size_t)op])
-                window_pipelines[(size_t)op] = build_pipeline(shaders::window_spv, sizeof(shaders::window_spv), &op);
+                window_pipelines[(size_t)op] = build_pipeline(shaders::window_spv, sizeof(shaders::window_spv), (uint32_t)op);
     }
 
     // 'op': value of the constant OP of the shader, if it has one.
-    VkPipeline build_pipeline(const unsigned char* const code, const size_t size, const Gpu_op* const op) const
+    VkPipeline build_pipeline(const unsigned char* const code, const size_t size, const std::optional<uint32_t> op = {}) const
     {
         VkShaderModuleCreateInfo module_info{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
         module_info.codeSize = size;
         module_info.pCode = (const uint32_t*)code;
         VkShaderModule module;
         check(vkCreateShaderModule(device, &module_info, nullptr, &module), "vkCreateShaderModule()");
-        const uint32_t constant = op ? (uint32_t)*op : 0;
+        const uint32_t constant = op.value_or(0);
         const VkSpecializationMapEntry entry{ 0, 0, sizeof(constant) };
         const VkSpecializationInfo constants{ 1, &entry, sizeof(constant), &constant };
         VkComputePipelineCreateInfo info{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
@@ -585,6 +603,71 @@ struct Gpu::Impl
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0,
                              nullptr, 0, nullptr);
         check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
+    }
+
+    // The CPU and message.comp answer each other. No value if one of them does not see the messages of the other.
+    std::optional<double> exchange(const uint32_t op, volatile uint32_t* const data)
+    {
+        constexpr uint32_t answer = 64;      // index: 256 bytes further, another line in any cache
+        constexpr uint32_t looks = 1u << 20; // of the GPU, a fraction of a second
+        constexpr uint32_t stop = 0xffffffff;
+        constexpr double warm_up = 20e-3; // seconds, for the clock of the GPU to rise
+        constexpr int batches = 15, round_trips = 200;
+
+        if (!message_pipelines[op])
+            message_pipelines[op] = build_pipeline(shaders::message_spv, sizeof(shaders::message_spv), op);
+        data[0] = 0;
+        data[answer] = 0;
+        push_out();
+        chain = 1; // the data of the other kernels is gone
+
+        const VkCommandBuffer c = slots[0].commands;
+        const VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer()");
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, message_pipelines[op]);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+        const Push push{ answer, looks, 0 };
+        vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(c, 1, 1, 1);
+        check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
+        VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &c;
+        check(vkQueueSubmit(queue, 1, &submit, slots[0].fence), "vkQueueSubmit()");
+
+        uint32_t v = 0;
+        const auto answered = [&] // v + 1: the GPU has seen v
+        {
+            for (uint32_t i = 1; data[answer] != v + 1; i++)
+                if (i % 4096 == 0 && vkGetFenceStatus(device, slots[0].fence) == VK_SUCCESS) return data[answer] == v + 1;
+            return true;
+        };
+        const auto batch = [&]
+        {
+            for (int i = 0; i < round_trips; i++)
+            {
+                data[0] = ++v;
+                push_out();
+                if (!answered()) return false;
+            }
+            return true;
+        };
+        std::vector<double> times;
+        bool works = answered();
+        for (const double start = now_s(); works && now_s() < start + warm_up;)
+            works = batch();
+        while (works && times.size() < batches)
+        {
+            const double start = now_s();
+            works = batch();
+            times.push_back((now_s() - start) / (2. * round_trips));
+        }
+        data[0] = stop;
+        push_out();
+        check(vkWaitForFences(device, 1, &slots[0].fence, VK_TRUE, timeout_ns), "vkWaitForFences()");
+        check(vkResetFences(device, 1, &slots[0].fence), "vkResetFences()");
+        if (!works) return {};
+        return median(times);
     }
 
     Run execute(const Gpu_op op, const size_t passes, const double seconds)
@@ -704,7 +787,7 @@ Gpu::latency(const size_t window)
     const size_t links = window / link_size;
     if (links < 2 || window > all_bytes()) throw std::invalid_argument("Gpu::latency: no chain of this size");
     if (!impl->chase_pipeline)
-        impl->chase_pipeline = impl->build_pipeline(shaders::chase_spv, sizeof(shaders::chase_spv), nullptr);
+        impl->chase_pipeline = impl->build_pipeline(shaders::chase_spv, sizeof(shaders::chase_spv));
     if (impl->chain != links * link_size)
     {
         constexpr size_t words = link_size / sizeof(uint32_t);
@@ -733,6 +816,27 @@ Gpu::latency(const size_t window)
     const double seconds = r.passes[0][1].seconds / impl->reads;
     impl->reads = 0;
     return seconds;
+}
+
+std::optional<double>
+Gpu::message_time()
+{
+    if (!impl->type.host_visible || !impl->type.host_coherent) return {};
+    struct Mapped
+    {
+        const Impl& impl;
+        volatile uint32_t* const data = (volatile uint32_t*)impl.map();
+        ~Mapped() { vkUnmapMemory(impl.device, impl.memory); }
+    } const mapped{ *impl };
+    for (const int op : { 0, 1 }) // some caches of a GPU keep the old value, but not for an atomic operation
+    {
+        if (impl->looks_with >= 0 && impl->looks_with != op) continue;
+        const auto seconds = impl->exchange((uint32_t)op, mapped.data);
+        if (!seconds) continue;
+        impl->looks_with = op;
+        return seconds;
+    }
+    return {};
 }
 
 void

@@ -113,6 +113,11 @@ class UMA_BENCH_EXPORT Gpu
     // places there. No value if the driver has no memory at all that the CPU can write.
     std::optional<double> latency(size_t window);
 
+    // Seconds for a message to go from the calling thread to a thread of the GPU, or back: half a round trip. The kernel
+    // runs all along, its launch does not count. Pin the thread first. No value if the CPU cannot write in this memory
+    // without a flush, or if one of the two does not see what the other one writes: Vulkan does not promise it.
+    std::optional<double> message_time();
+
     void set_compute_iterations(uint32_t n); // length of a COMPUTE pass
     uint32_t compute_iterations() const;
 

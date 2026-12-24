@@ -1,0 +1,49 @@
+#version 450
+
+// The answers of the GPU to the messages of the CPU, for Gpu::message_time(). A single thread waits for each message in one
+// place of the memory, and answers in another one: neither side ever writes where the other one does.
+//
+// Vulkan does not promise that a kernel sees what the CPU writes while it runs. It depends on the machine and on the kind of
+// memory, so this kernel gives up by itself: it must never wait for ever.
+
+layout(local_size_x = 1) in;
+
+layout(constant_id = 0) const uint OP = 0; // how to look at the message. 0: a read, 1: an atomic operation
+
+layout(std430, set = 0, binding = 0) coherent volatile buffer Data
+{
+    uint data[];
+};
+
+layout(push_constant) uniform Push
+{
+    uint answer; // index of the place where the GPU writes. The CPU writes at index 0
+    uint looks;  // in vain, before giving up
+}
+pc;
+
+const uint STOP = 0xffffffffu, NEVER = 0xfffffffeu;
+
+uint
+look()
+{
+    // the exchange never takes place, as the CPU never writes this value: an atomic read, which some caches do not serve
+    return OP == 0 ? data[0] : atomicCompSwap(data[0], NEVER, NEVER);
+}
+
+void
+main()
+{
+    for (uint expected = 1;; expected++)
+    {
+        data[pc.answer] = expected; // the first one says that the kernel has started
+        memoryBarrierBuffer();
+        uint left = pc.looks, seen = look();
+        while (seen != expected && seen != STOP && left > 0)
+        {
+            seen = look();
+            left--;
+        }
+        if (seen != expected) return;
+    }
+}

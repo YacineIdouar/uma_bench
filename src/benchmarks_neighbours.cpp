@@ -3,8 +3,11 @@
 #include <cstdint>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 #include "clock.hpp"
@@ -195,5 +198,77 @@ Neighbours::save(const std::string& dir) const
     Csv csv(dir + "/neighbours.csv", { "cpu_a", "cpu_b", "ns" });
     for (const auto& p : pairs)
         csv.row(p.cpu_a, p.cpu_b, p.ns);
+}
+
+Gpu_neighbours
+measure_gpu_neighbours(const Topology& topology, const Gpu_info& info, const Progress& progress)
+{
+    // Best of a few launches: other programs can only make one slower. Two launches may also differ by a factor of two, but
+    // the same few values come back.
+    const auto message_ns = [](Gpu& gpu, const int cpu, const int launches) -> std::optional<double>
+    {
+        const Pin pin(cpu);
+        std::optional<double> best;
+        for (int i = 0; i < launches; i++)
+        {
+            const auto seconds = gpu.message_time();
+            if (!seconds) return {};
+            best = std::min(best.value_or(1.), *seconds);
+        }
+        return *best * 1e9;
+    };
+    Gpu_neighbours n;
+    const auto& cpus = topology.cpus();
+    std::unique_ptr<Gpu> gpu;
+    double fastest = 0.;
+    std::set<unsigned> tried;
+    for (const auto& type : info.memory_types)
+    {
+        if (!type.usable || !type.host_visible || !type.host_coherent || tried.count(type.flags)) continue;
+        Gpu_options small;
+        small.bytes = 1u << 20;
+        small.parts = 1;
+        small.memory_type = type.index;
+        std::unique_ptr<Gpu> candidate;
+        try
+        {
+            candidate.reset(new Gpu(info, small));
+        }
+        catch (const std::invalid_argument&) // not for buffers
+        {
+            continue;
+        }
+        tried.insert(type.flags);
+        const auto ns = message_ns(*candidate, cpus[0].os, 5);
+        if (progress)
+            progress("messages between CPU " + std::to_string(cpus[0].os) + " and the GPU, " + type.name() + ": " +
+                     (ns ? ns_text(*ns) : "one does not see what the other writes"));
+        if (!ns || (gpu && *ns >= fastest)) continue;
+        fastest = *ns;
+        gpu = std::move(candidate);
+    }
+    if (!gpu) return n;
+    n.memory = gpu->memory_type();
+    if (progress) progress("messages between " + std::to_string(cpus.size()) + " CPUs and the GPU");
+    for (int round = 0; round < 3; round++) // at different moments, like the pairs of CPUs
+        for (size_t i = 0; i < cpus.size(); i++)
+        {
+            const auto ns = message_ns(*gpu, cpus[i].os, 2);
+            if (!ns) continue; // the thread was stopped for too long: the kernel has given up
+            const auto row = std::find_if(n.rows.begin(), n.rows.end(), [&](const auto& r) { return r.cpu == cpus[i].os; });
+            if (row == n.rows.end())
+                n.rows.push_back({ cpus[i].os, *ns });
+            else
+                row->ns = std::min(row->ns, *ns);
+        }
+    return n;
+}
+
+void
+Gpu_neighbours::save(const std::string& dir) const
+{
+    Csv csv(dir + "/neighbours_gpu.csv", { "cpu", "memory", "flags", "ns" });
+    for (const auto& r : rows)
+        csv.row(r.cpu, memory.index, memory.name(), r.ns);
 }
 }
