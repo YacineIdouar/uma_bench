@@ -49,6 +49,15 @@ sudo dnf install gcc-c++ make git cmake pkgconf-pkg-config hwloc-devel vulkan-he
 | Python with `jinja2` and `jsonschema` | Python 3.9 | The headers of MIPP, generated once |
 | `matplotlib` | | `scripts/report.py` and `scripts/snapshot.py`. Not needed on a machine that only measures |
 
+**CUDA, HIP and SYCL** (not needed): the same GPU kernels with the API of the vendor, to compare it with Vulkan. Install the one of
+your GPU:
+
+| API | For | Install | `cmake` option |
+|---|---|---|---|
+| CUDA | NVIDIA, also a Jetson (JetPack has it) | `cuda` on Arch, or the packages of [NVIDIA](https://developer.nvidia.com/cuda-downloads) | `-DUMA_BENCH_CUDA=ON` |
+| HIP | AMD | `rocm-hip-sdk` on Arch, or the packages of [AMD](https://rocm.docs.amd.com/) | `-DUMA_BENCH_HIP=ON` |
+| SYCL | Intel | `intel-oneapi-dpcpp-cpp intel-compute-runtime level-zero-headers level-zero-loader` on Arch, or the packages of [Intel](https://www.intel.com/content/www/us/en/developer/tools/oneapi/dpc-compiler.html) | `-DUMA_BENCH_SYCL=ON` |
+
 - **Ubuntu 22.04** has no `glslc` package. Take it from the [Vulkan SDK](https://vulkan.lunarg.com/), or build without the
   GPU.
 - **Check the GPU** with `vulkaninfo --summary` (package `vulkan-tools`): it must be in the list.
@@ -83,6 +92,19 @@ build/uma-bench caches                       # one benchmark alone, here the cac
 build/uma-bench memory                       # the one that compares the kinds of GPU memory (cached by the CPU or not...)
 scripts/memories.py results/<machine>        # its figure, memories.svg, and its tables, memories.md. --pdf: a PDF too
 ```
+
+With the API of the vendor, here CUDA. It is the same for `hip` and `sycl`:
+
+```sh
+cmake -B build -DUMA_BENCH_CUDA=ON && cmake --build build -j
+build/uma-bench inventory --api cuda         # results in results/<machine>/cuda: the messages between the CPU and the GPU
+build/uma-bench memory --api cuda            # and each way to allocate, 1 min for each one
+scripts/apis.py results/<machine>            # Vulkan and CUDA side by side: apis.svg and apis.md. The Vulkan results are needed too
+./run.sh --api cuda                          # or all the benchmarks with CUDA. report.py and the others take results/<machine>/cuda
+```
+
+- **HIP builds for the GPU of this machine.** For another one, add `-DUMA_BENCH_hip_FLAGS=--offload-arch=gfx1150`.
+- **SYCL only looks at Level Zero,** the driver of Intel. For another one, set `ONEAPI_DEVICE_SELECTOR` (e.g. `cuda:gpu`).
 
 No root needed, but Linux must open the DRAM counters: `sysctl kernel.perf_event_paranoid` must give 0 or less.
 
@@ -131,7 +153,10 @@ gpu.run(Gpu_op::READ, 100);
 The library prints nothing, reports errors as exceptions, leaves the caller's thread where it was, and gives no value
 (`std::optional`) for what a machine cannot count. No hwloc or Vulkan type appears in its headers.
 
-CMake options: `BUILD_SHARED_LIBS`, `UMA_BENCH_VULKAN` (OFF: CPU only), `UMA_BENCH_TOOLS`, `UMA_BENCH_TESTS`.
+CMake options: `BUILD_SHARED_LIBS`, `UMA_BENCH_VULKAN`, `UMA_BENCH_CUDA`, `UMA_BENCH_HIP`, `UMA_BENCH_SYCL` (all OFF: CPU only),
+`UMA_BENCH_TOOLS`, `UMA_BENCH_TESTS`. The last three APIs are modules, `libuma_bench_cuda.so` and so on, opened only when
+`list_gpus(Gpu_api::CUDA)` asks for them. They are looked for beside the program, then in `lib/uma_bench`; `UMA_BENCH_MODULES`
+gives another folder.
 
 ## Good to know
 

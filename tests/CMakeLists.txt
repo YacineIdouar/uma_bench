@@ -18,6 +18,19 @@ set_tests_properties(cpu PROPERTIES RUN_SERIAL ON)
 if(UMA_BENCH_VULKAN)
     set_tests_properties(gpu PROPERTIES RUN_SERIAL ON)
 endif()
+# the same test for the modules, which are in the build folder
+foreach(api cuda hip sycl)
+    string(TOUPPER ${api} name)
+    if(UMA_BENCH_${name})
+        if(NOT TARGET test_gpu)
+            add_executable(test_gpu test_gpu.cpp)
+            target_link_libraries(test_gpu PRIVATE uma_bench::uma_bench)
+        endif()
+        add_test(NAME gpu_${api} COMMAND test_gpu ${api})
+        set_tests_properties(gpu_${api} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RUN_SERIAL ON
+                             ENVIRONMENT UMA_BENCH_MODULES=${PROJECT_BINARY_DIR})
+    endif()
+endforeach()
 
 add_test(NAME clocks COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/test_clocks.sh ${PROJECT_SOURCE_DIR}/scripts/clocks.sh)
 add_test(NAME consumer

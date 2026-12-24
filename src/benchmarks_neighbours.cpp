@@ -105,7 +105,7 @@ std::string
 ns_text(const double ns)
 {
     std::ostringstream s;
-    s.precision(3);
+    s.precision(ns < 1000 ? 3 : 4); // 1041 and not 1.04e+03
     s << ns << " ns";
     return s.str();
 }
@@ -221,10 +221,10 @@ measure_gpu_neighbours(const Topology& topology, const Gpu_info& info, const Pro
     const auto& cpus = topology.cpus();
     std::unique_ptr<Gpu> gpu;
     double fastest = 0.;
-    std::set<unsigned> tried;
+    std::set<std::string> tried;
     for (const auto& type : info.memory_types)
     {
-        if (!type.usable || !type.host_visible || !type.host_coherent || tried.count(type.flags)) continue;
+        if (!type.usable || !type.host_visible || !type.host_coherent || tried.count(type.name())) continue;
         Gpu_options small;
         small.bytes = 1u << 20;
         small.parts = 1;
@@ -238,11 +238,12 @@ measure_gpu_neighbours(const Topology& topology, const Gpu_info& info, const Pro
         {
             continue;
         }
-        tried.insert(type.flags);
+        tried.insert(type.name());
         const auto ns = message_ns(*candidate, cpus[0].os, 5);
         if (progress)
             progress("messages between CPU " + std::to_string(cpus[0].os) + " and the GPU, " + type.name() + ": " +
                      (ns ? ns_text(*ns) + ", " + candidate->message_read() + " reads" : "one does not see what the other writes"));
+        n.kinds.push_back({ type, candidate->message_read(), ns });
         if (!ns || (gpu && *ns >= fastest)) continue;
         fastest = *ns;
         gpu = std::move(candidate);
@@ -271,5 +272,8 @@ Gpu_neighbours::save(const std::string& dir) const
     Csv csv(dir + "/neighbours_gpu.csv", { "cpu", "memory", "flags", "read", "ns" });
     for (const auto& r : rows)
         csv.row(r.cpu, memory.index, memory.name(), read, r.ns);
+    Csv all(dir + "/neighbours_gpu_memories.csv", { "memory", "flags", "vulkan", "read", "ns" });
+    for (const auto& k : kinds)
+        all.row(k.memory.index, k.memory.name(), k.memory.vulkan_name(), k.ns ? k.read : "none", k.ns);
 }
 }

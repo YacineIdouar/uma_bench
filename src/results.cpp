@@ -233,7 +233,7 @@ save_inventory(const std::string& dir,
                             std::to_string(x.heap_bytes) + ", \"device_local\": " + boolean(x.device_local) +
                             ", \"host_visible\": " + boolean(x.host_visible) + ", \"host_coherent\": " +
                             boolean(x.host_coherent) + ", \"host_cached\": " + boolean(x.host_cached) + ", \"flags\": " +
-                            std::to_string(x.flags) + " }");
+                            std::to_string(x.flags) + ", \"name\": " + quoted(x.name()) + " }");
         gpu_list.push_back(object({ { "name", quoted(g.name) },
                                     { "driver", quoted(g.driver) },
                                     { "integrated", boolean(g.integrated) },

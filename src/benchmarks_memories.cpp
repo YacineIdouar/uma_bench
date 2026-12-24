@@ -22,7 +22,7 @@ measure_gpu_memories(const Topology& topology, const Gpu_info& info, const Memor
     for (const auto& type : info.memory_types)
     {
         const auto& known = result.memories;
-        if (!type.usable || std::any_of(known.begin(), known.end(), [&](const auto& k) { return k.flags == type.flags; }))
+        if (!type.usable || std::any_of(known.begin(), known.end(), [&](const auto& k) { return k.name() == type.name(); }))
             continue;
         try
         {
@@ -77,9 +77,9 @@ measure_gpu_memories(const Topology& topology, const Gpu_info& info, const Memor
 void
 Gpu_memories::save(const std::string& dir) const
 {
-    Csv m(dir + "/memory_types.csv", { "memory", "flags", "heap_bytes", "usual" });
+    Csv m(dir + "/memory_types.csv", { "memory", "flags", "heap_bytes", "usual", "vulkan" });
     for (const auto& x : memories)
-        m.row(x.index, x.name(), x.heap_bytes, x.index == usual ? 1 : 0);
+        m.row(x.index, x.name(), x.heap_bytes, x.index == usual ? 1 : 0, x.vulkan_name());
     Csv b(dir + "/memory_bandwidth.csv", { "memory", "round", "cpu", "cpu_op", "gpu_op", "cpu_bytes_per_s", "gpu_bytes_per_s" });
     for (const auto& x : rates)
         b.row(x.memory, x.round, cpu, x.cpu_op, x.gpu_op, x.cpu_bytes_per_second, x.gpu_bytes_per_second);

@@ -80,14 +80,20 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `
   is used: it is in `neighbours_gpu.csv`. If none works, the file is empty and the figure has no GPU. The kernel gives up by
   itself, in less than a second.
 - **On the laptop** (Core Ultra 7 165H, 24 December 2026): 343 ns with a P-core or an E-core, 365 ns with an LPE-core. Between two
-  cores, it is 15 to 98 ns. `HOST_CACHED` memory is a little slower, 385 ns. The NVIDIA GPU of this laptop does not see the
-  messages in the memory of the CPU, only in its own (about 660 ns): a Jetson may have the same problem, not tested yet.
+  cores, it is 15 to 98 ns. `HOST_CACHED` memory is a little slower, 385 ns.
+- **Vulkan may fail where the API of the vendor works.** With Vulkan, the NVIDIA GPU of this laptop does not see the messages in
+  the memory of the CPU, only in its own (660 to 820 ns). With CUDA, it sees them in both, in about 1000 ns, with volatile reads.
+  The reason is very probably its L2: with Vulkan it keeps a copy of the memory of the CPU, with CUDA it does not (see "The same
+  kernels with CUDA, HIP and SYCL", §2.6). The Jetson AGX Orin, the M1 Ultra and the CIX P1 gave no answer with Vulkan, whatever the memory
+  and the read. On the Jetson, try `uma-bench inventory --api cuda`.
 - **Three ways to read the message,** tried in this order: a volatile read, an atomic operation, a non-temporal read. The first one
   that works is used: it is in the column `read` of `neighbours_gpu.csv`. For a volatile read, Mesa skips all the caches of an Intel
   GPU like the one of the laptop, but only the first one from Xe2 on: a Core Ultra 7 256V read the old value for ever in its last
-  cache (8 MB). A non-temporal read skips them all. On the laptop, it takes about 20 ns more than a volatile one.
-- **Run it twice.** In another run on the laptop, started 50 s after the machine, the E-cores took 604 ns and not 343. The lines
-  between the E-cores and the LPE-cores took twice as long too (180 ns and not 84). The P-cores had not changed (347 ns).
+  cache (8 MB). A non-temporal read skips them all: 529 ns there, from any core. On the laptop, it takes about 20 ns more than a
+  volatile one.
+- **Run it twice.** In one run on the laptop, started 50 s after the machine, the E-cores took 604 ns and not about 345 as in the
+  others. The lines between the E-cores and the LPE-cores took twice as long too (180 ns and not 84). The P-cores had not changed
+  (347 ns).
 
 ### 2.3 `check_counters()`: B1, do the DRAM counters tell the truth?
 
@@ -209,6 +215,7 @@ noisy to tell: measure again on a quiet machine, do not guess.
     | M1 Ultra | The E-cores | ~112 MB | 85 / 72 GB/s | 79 / 61 GB/s | Yes: 96 MB in the published specifications. The figures use this size |
     | Core Ultra 7 256V | Nothing near 8 MB | ~24 MB (LPE-cores), ~96 MB (P-cores) | 57 / 50, 119 / 96 GB/s | 46 / 33, 46 / 40 GB/s | These steps are not: the published size is 8 MB. The figures show it without a measure |
     | CIX P1 | The GPU | ~16 MB | 82 / 54 GB/s | 59 / 39 GB/s | No: it is as large as the L3 of the CPU (~16 MB found, 12 MB published), and one core finds a single cache there, then the DRAM. Radxa, which sells boards with this chip, calls this L3 the "System Cache". The GPU very probably uses it too: from 3 to 16 MB, its latency is 150 ns shorter in `HOST_CACHED` memory than in the usual one, which is what the CPU gains there (187 ns in the DRAM, 35 in the L3), and the two are almost the same in 64 MB. The translation of addresses should be the same for both, so it is a cache. The figures draw this L3 as shared with the GPU (`GPU_IN_L3` in `scripts/report.py`) |
+    | CIX P1 | The E-cores, in the run of 24 December 2026 | ~48 MB | 42 / 40 GB/s | 76 / 53 GB/s | No: the latency shows no cache of this size on any core, it goes from the L3 to the DRAM. When the latency found the caches of these cores, the figures ignore a step that only the bandwidth shows |
     | Jetson AGX Orin | Not found by the search, but visible in the curve of one core | | 28 GB/s in 4 MB / 10 in the DRAM | 29 / 20 GB/s | Yes: 4 MB in the slides of NVIDIA (Hot Chips 2022). The figures use this size, without a measure. The latency of the GPU shows no cache after its own L2, of 4 MB too |
 
   - **It misses** a cache less than about 4 times larger than what is above it. All the cores together have large caches, so one
@@ -388,6 +395,61 @@ do not change: the first cache still keeps them. In the DRAM, all the kinds have
 | GPU writes in 1 MB | 695 GB/s | 92 GB/s |
 | GPU latency in 1 MB | 102 ns | 411 ns |
 | GPU reads in 128 MB | 97 GB/s | 96 GB/s |
+
+#### The same kernels with CUDA, HIP and SYCL
+
+- **Why:** Vulkan is not what programs use to compute on these GPUs. Is a difference between two machines a difference of the
+  hardware, or of the driver? With `--api cuda`, `hip` or `sycl`, the same benchmarks run with the API of the vendor.
+- **The same work:** the kernels of `src/gpu_kernels.hpp` are the shaders, written once for the three languages: same loops,
+  accesses of 16 bytes, groups of 64 threads, same values. Only the compiler and the driver change. `verify()` checks them too.
+- **Modules:** each API is a library of its own, `libuma_bench_cuda.so` for example, which its own compiler builds. The program
+  opens it only when it is asked for: it needs neither CUDA, nor ROCm, nor oneAPI otherwise. Where it runs, the API must be there.
+- **Results apart:** in `results/<machine>/cuda`, with the same files. The column `vulkan` of `memory_types.csv` and
+  `neighbours_gpu_memories.csv` gives the flags that say the same in Vulkan. `scripts/apis.py` uses it to draw them side by side.
+
+What does the same as each kind of Vulkan memory. On an integrated GPU, all of them are `DEVICE_LOCAL` too:
+
+| Vulkan flags | CUDA | HIP, on AMD | SYCL, on Intel |
+|---|---|---|---|
+| `DEVICE_LOCAL` | `cudaMalloc` | `hipMalloc` | `malloc_device` |
+| `HOST_VISIBLE`, `HOST_COHERENT` | `cudaHostAlloc(WriteCombined)` | None: the flag exists but does nothing | `zeMemAllocHost(BIAS_WRITE_COMBINED)` |
+| + `HOST_CACHED` | `cudaHostAlloc` | `hipHostMalloc(NonCoherent)`, `hipMallocManaged` + `SetCoarseGrain` | `malloc_host` |
+| + `HOST_CACHED` and `DEVICE_LOCAL` | `cudaMallocManaged` | | `malloc_shared` |
+| `DEVICE_LOCAL`, `DEVICE_COHERENT_AMD`, `DEVICE_UNCACHED_AMD` | None | `hipExtMallocWithFlags(Finegrained)`, `(Uncached)` | `zeMemAllocDevice(BIAS_UNCACHED)` |
+| `HOST_VISIBLE`, `HOST_COHERENT`, and the two of AMD | None | `hipHostMalloc(Coherent)`, `(Uncached)`, `hipMallocManaged` (these three are `HOST_CACHED` too) | `zeMemAllocHost(BIAS_UNCACHED)` |
+| `DEVICE_LOCAL`, `RDMA_CAPABLE_NV` | `cuMemCreate(gpuDirectRDMACapable)` | None | None |
+
+- **The flags are what the documentation says, not a measure.** For HIP, it is the table of
+  [AMD](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_runtime_api/memory_management/coherence_control.html):
+  coarse-grained memory is cached by the GPU, and fine-grained memory is seen by both sides while a kernel runs. The library
+  cannot tell if a driver ignores a flag: the measures can.
+- **On a Jetson,** the GPU caches `cudaMalloc` and `cudaMallocManaged` but not `cudaHostAlloc`
+  ([NVIDIA](https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/index.html)). The CPU must not touch managed memory while a kernel
+  runs there: it is not tried for the messages.
+- **What has no equivalent:** the memory of a graphics card that the CPU writes directly (`DEVICE_LOCAL` and `HOST_VISIBLE`, its
+  *BAR*). `cudaMallocManaged` is not the same: its pages move to the side that uses them.
+- **The compilers change the reads.** We looked at the code that they give for the GPU:
+  - On AMD, the compiler of HIP sees that the latency kernel has a single thread, and reads through the scalar cache. The shader
+    goes through the vector cache, like all the other kernels. An empty instruction (`KEEP_VECTOR`) makes HIP do the same.
+  - On Intel, the compiler of SYCL forgets that a read must skip the caches when the memory is an argument of the kernel, or when
+    the kernel has two such reads. The GPU then never saw the messages in `malloc_host`. The kernel gets the address as a number,
+    and has a single read.
+- **The clock of the Intel GPUs starts again from 0** every 224 s: SYCL gives the times of the kernels on 32 bits of a clock at
+  19.2 MHz. The module takes care of it. With Vulkan, the library already did.
+- **HIP has not run on an AMD GPU yet.** It is compiled for the HX 370 and the BC-250, and the same source passes the tests on the
+  NVIDIA GPU of the laptop, but without the kinds of memory that only AMD has.
+
+**CUDA and Vulkan on the same GPU** (RTX 500 Ada of the laptop, 24 December 2026, one round). It is a graphics card: its own
+memory is not the one of the CPU. The kernels are worth the same, 1 to 2% apart in its memory. The difference is in the L2: CUDA
+does not use it for the memory of the CPU, and Vulkan does:
+
+| | `DEVICE_LOCAL`: Vulkan | `cudaMalloc` | `HOST_VISIBLE`, `HOST_COHERENT`, `HOST_CACHED`: Vulkan | `cudaHostAlloc` |
+|---|---|---|---|---|
+| Reads in 1 MB | 1368 GB/s | 1089 GB/s | 1894 GB/s | 14 GB/s |
+| Latency in 1 MB | 104 ns | 103 ns | 155 ns | 938 ns |
+| Reads, writes in the memory | 124, 123 GB/s | 122, 121 GB/s | 13, 13 GB/s | 13, 13 GB/s |
+| Latency in 128 MB | 241 ns | 241 ns | 1098 ns | 959 ns |
+| Message between the CPU and the GPU | The CPU cannot use it | The CPU cannot use it | No answer | 1089 ns |
 
 ### 2.7 What does a write really cost?
 
@@ -598,7 +660,7 @@ both kinds of writes.
 
 | Function | What it does | Why use it |
 |---|---|---|
-| `list_gpus()` | Describes each GPU that Vulkan sees | Find the integrated one (`integrated`), its driver and its memory types |
+| `list_gpus(api)`, `gpu_api_problem(api)` | Describes each GPU that Vulkan sees, or CUDA, HIP or SYCL. If there is none, says what is missing | Find the integrated one (`integrated`), its driver and its memory types. `Gpu` then uses the same API |
 | `Gpu(info, options)` | Opens a GPU and allocates its memory | The GPU counterpart of `Cpu_load` |
 | `run(op, passes)`, `run_for(op, seconds)` | Same as for the CPU | Same reasons. Kernels are queued in advance, so the load has no gaps, and the GPU's own clock times them |
 | `verify()` | Runs the kernels and checks what they wrote | Do it once per machine: a driver bug could give a fast but wrong kernel. Returns `false` if the CPU cannot see that memory |
@@ -735,12 +797,13 @@ The GPU figure covers its whole 2 s, including the moments when the CPU was not 
 | `build/uma-bench caches` | `measure_background()`, then the caches of B3 | 2 min |
 | `build/uma-bench memory` | `measure_background()`, then `measure_gpu_memories()` | 1 min for each kind of memory |
 | `scripts/memories.py results/<machine>` | The kinds of memory side by side: `memories.svg` and `memories.md`. `--pdf` for a paper | |
+| `scripts/apis.py results/<machine>` | Vulkan and the API of the vendor side by side, after both `memory` runs: `apis.svg` and `apis.md`. `--pdf` for a paper | |
 | `scripts/report.py results/<machine>` | Tables in `report.md`, and figures in SVG. `--pdf`: also in PDF, for LaTeX | |
 | `scripts/snapshot.py results/<machine>` | `NAME_architecture.svg`, where `NAME` is a short name such as `M1u` or `AI370`: (a) caches and memory with the bandwidth of each level, (b) how the CPU and the GPU share the DRAM. The caption is in the `.txt` file. If the latencies of all the cores were measured (`uma-bench caches --latency`), `NAME_latency.svg` too: the same machine, with the latencies only (`--latency`: this one alone). `--pdf`: also in PDF, for LaTeX | |
 | `sudo scripts/clocks.sh lock`, then `restore` | Fixes the clocks, then puts them back | |
 
-`uma-bench` also takes `--out DIR`, `--gpu NAME`, `--no-gpu`, `--drift S` and `--quick`. Without `--out`, a new run replaces the
-previous results of the machine.
+`uma-bench` also takes `--api cuda|hip|sycl`, `--out DIR`, `--gpu NAME`, `--no-gpu`, `--drift S` and `--quick`. Without `--out`,
+a new run replaces the previous results of the machine, those of the same API only.
 
 ---
 

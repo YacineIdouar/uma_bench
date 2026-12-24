@@ -1,29 +1,21 @@
 #include <algorithm>
-#include <atomic>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
 #include <vulkan/vulkan.h>
 
-#include "chain.hpp"
-#include "clock.hpp"
-#include "gpu_common.hpp"
+#include "gpu_device.hpp"
 #include "shaders/chase_spv.hpp"
 #include "shaders/compute_spv.hpp"
 #include "shaders/load_spv.hpp"
 #include "shaders/message_spv.hpp"
 #include "shaders/window_spv.hpp"
-#include "uma_bench/results.hpp"
 
 namespace uma_bench
 {
 namespace
 {
-constexpr uint32_t group_size = 64; // local_size_x of the shaders
-constexpr size_t vec4_size = 16;    // what a thread reads or writes at a time
-constexpr size_t in_flight = 4;     // launches queued at the same time, each one on its part of the memory
 constexpr uint64_t timeout_ns = 20'000'000'000;
 
 void
@@ -191,28 +183,8 @@ is_usable(const VkPhysicalDevice device)
            compute_family(queue_families(device)) >= 0;
 }
 
-// The message must leave the core now, also from the write buffers of a memory that the CPU does not cache.
-inline void
-push_out()
-{
-#if defined(__aarch64__)
-    asm volatile("dsb st" ::: "memory");
-#else
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
-}
-
-struct Push
-{
-    uint32_t n;          // vec4 to go over; for message.comp, where to answer
-    uint32_t iterations; // of compute.comp; for window.comp, vec4 that each thread touches; for chase.comp, reads; for
-                         // message.comp, looks before giving up
-    uint32_t base;       // of load.comp: where the part starts, in vec4
-};
-}
-
 std::vector<Gpu_info>
-list_gpus()
+list()
 {
     std::vector<Gpu_info> v;
     std::unique_ptr<Instance> instance;
@@ -229,36 +201,13 @@ list_gpus()
     return v;
 }
 
-const char*
-to_string(const Gpu_op op)
-{
-    return gpu_op_name(op);
-}
-
-Traffic
-expected_traffic(const Gpu_op op, const double bytes)
-{
-    return gpu_traffic(op, bytes);
-}
-
-struct Gpu::Impl
+class Vulkan_device final : public Gpu_device
 {
     struct Slot
     {
         VkCommandBuffer commands = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
     };
-
-    Gpu_info info;
-    Gpu_memory_type type;
-    size_t bytes = 0; // of a part
-    size_t parts = 1; // one after the other in the buffer; launch i goes over part i % parts
-    uint32_t groups = 0;
-    uint32_t iterations = 1000;
-    size_t window = 0;  // bytes, 0: none
-    uint32_t steps = 0; // vec4 that each thread touches in the window
-    uint32_t reads = 0; // of the next passes, which follow the chain; 0: ordinary passes
-    size_t chain = 0;   // bytes that a chain covers, instead of the data of the other kernels
 
     Instance instance;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -270,16 +219,14 @@ struct Gpu::Impl
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-    VkPipeline pipelines[4] = {};        // indexed by Gpu_op
-    VkPipeline window_pipelines[2] = {}; // READ and WRITE in a window
-    VkPipeline chase_pipeline = VK_NULL_HANDLE;
-    VkPipeline message_pipelines[3] = {}; // see OP in message.comp
-    int looks_with = -1;                  // the one of them that works in this memory; -1: not known yet
+    VkPipeline pipelines[gpu_kernel_count] = {}; // indexed by Gpu_kernel
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
     Slot slots[in_flight];
+    uint64_t origin = 0; // ticks: the start of the first launch
 
-    ~Impl()
+  public:
+    ~Vulkan_device() override
     {
         if (!device) return;
         vkDeviceWaitIdle(device);
@@ -289,11 +236,6 @@ struct Gpu::Impl
         vkDestroyCommandPool(device, command_pool, nullptr);
         for (const auto p : pipelines)
             vkDestroyPipeline(device, p, nullptr);
-        for (const auto p : window_pipelines)
-            vkDestroyPipeline(device, p, nullptr);
-        for (const auto p : message_pipelines)
-            vkDestroyPipeline(device, p, nullptr);
-        vkDestroyPipeline(device, chase_pipeline, nullptr);
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
         vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
@@ -311,8 +253,7 @@ struct Gpu::Impl
         {
             if (!is_usable(d)) continue;
             info = describe(d, index++);
-            if (info.index != wanted.index) continue;
-            if (info.name != wanted.name) break;
+            if (info.index != wanted.index || info.name != wanted.name) continue;
             physical = d;
             break;
         }
@@ -377,16 +318,10 @@ struct Gpu::Impl
     {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(physical, &p);
-        // whole vec4, the same number in both halves
-        bytes = std::min<size_t>(o.bytes, p.limits.maxStorageBufferRange) / 4096 * 4096;
-        if (!bytes) throw std::invalid_argument("Gpu: the memory must be at least 4096 bytes");
         size_t heap = 0;
         for (const auto& t : info.memory_types)
             if (o.memory_type < 0 ? t.device_local : o.memory_type == t.index) heap = std::max(heap, t.heap_bytes);
-        const size_t room = std::min<size_t>(p.limits.maxStorageBufferRange, heap / 4) / bytes;
-        parts = std::clamp<size_t>(std::min<size_t>(o.parts, room), 1, in_flight);
-        groups = std::min(o.groups, p.limits.maxComputeWorkGroupCount[0]);
-        if (!groups) throw std::invalid_argument("Gpu: 0 work groups");
+        plan(o, p.limits.maxStorageBufferRange, heap, p.limits.maxComputeWorkGroupCount[0]);
 
         VkBufferCreateInfo buffer_info{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
         buffer_info.size = bytes * parts;
@@ -394,56 +329,39 @@ struct Gpu::Impl
         check(vkCreateBuffer(device, &buffer_info, nullptr, &buffer), "vkCreateBuffer()");
         VkMemoryRequirements needs;
         vkGetBufferMemoryRequirements(device, buffer, &needs);
-        int best = -1, best_score = -1;
-        for (const auto& t : info.memory_types)
-        {
-            if (!(needs.memoryTypeBits & (1u << t.index))) continue;
-            if (o.memory_type < 0 ? !t.ordinary : o.memory_type != t.index || !t.usable) continue;
-            const int score = 4 * t.device_local + 2 * (t.host_visible && t.host_coherent) + !t.host_cached;
-            if (score > best_score)
-            {
-                best = t.index;
-                best_score = score;
-            }
-        }
-        if (best < 0) throw std::invalid_argument("Gpu: no usable memory of type " + std::to_string(o.memory_type));
-        type = info.memory_types[(size_t)best];
+        choose_memory(o, [&](const Gpu_memory_type& t) { return (needs.memoryTypeBits & (1u << t.index)) != 0; });
         VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         alloc.allocationSize = needs.size;
-        alloc.memoryTypeIndex = (uint32_t)best;
+        alloc.memoryTypeIndex = (uint32_t)type.index;
         check(vkAllocateMemory(device, &alloc, nullptr, &memory), "vkAllocateMemory()");
         check(vkBindBufferMemory(device, buffer, memory, 0), "vkBindBufferMemory()");
+        describe_buffer();
     }
 
-    // Memory that the CPU can write, mapped. The caches of the CPU count if it is not coherent.
-    void* map() const
+    void* map() override
     {
         void* mapped = nullptr;
         check(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory()");
         return mapped;
     }
 
-    VkMappedMemoryRange whole() const
+    void unmap() override { vkUnmapMemory(device, memory); }
+
+    void flush() override // the caches of the CPU count if the memory is not coherent
     {
-        VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
-        range.memory = memory;
-        range.size = VK_WHOLE_SIZE;
-        return range;
+        const VkMappedMemoryRange range = whole();
+        if (!type.host_coherent) check(vkFlushMappedMemoryRanges(device, 1, &range), "vkFlushMappedMemoryRanges()");
     }
 
-    // 'fill' writes the first 'size' bytes. Directly if the CPU can, or else in another memory that the GPU then copies.
-    // Returns false if there is no such memory.
-    template<typename Fill>
-    bool upload(const size_t size, const Fill& fill)
+    void invalidate() override
     {
-        if (type.host_visible)
-        {
-            fill(map());
-            const VkMappedMemoryRange range = whole();
-            if (!type.host_coherent) check(vkFlushMappedMemoryRanges(device, 1, &range), "vkFlushMappedMemoryRanges()");
-            vkUnmapMemory(device, memory);
-            return true;
-        }
+        const VkMappedMemoryRange range = whole();
+        if (!type.host_coherent) check(vkInvalidateMappedMemoryRanges(device, 1, &range), "vkInvalidateMappedMemoryRanges()");
+    }
+
+    // In a memory that the CPU can write, which the GPU then copies.
+    bool upload(const size_t size, const std::function<void(void*)>& fill) override
+    {
         struct Staging
         {
             VkDevice device;
@@ -492,7 +410,16 @@ struct Gpu::Impl
         return true;
     }
 
-    void build_pipelines()
+  private:
+    VkMappedMemoryRange whole() const
+    {
+        VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        range.memory = memory;
+        range.size = VK_WHOLE_SIZE;
+        return range;
+    }
+
+    void describe_buffer()
     {
         VkDescriptorSetLayoutBinding binding{};
         binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -521,26 +448,13 @@ struct Gpu::Impl
         write.pBufferInfo = &range;
         vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
 
-        const VkPushConstantRange push{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push) };
+        const VkPushConstantRange push{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Kernel_args) };
         VkPipelineLayoutCreateInfo layout_info{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         layout_info.setLayoutCount = 1;
         layout_info.pSetLayouts = &set_layout;
         layout_info.pushConstantRangeCount = 1;
         layout_info.pPushConstantRanges = &push;
         check(vkCreatePipelineLayout(device, &layout_info, nullptr, &pipeline_layout), "vkCreatePipelineLayout()");
-
-        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
-            pipelines[(size_t)op] = build_pipeline(shaders::load_spv, sizeof(shaders::load_spv), (uint32_t)op);
-        pipelines[(size_t)Gpu_op::COMPUTE] =
-          build_pipeline(shaders::compute_spv, sizeof(shaders::compute_spv));
-    }
-
-    // Apart, for the first window only: if a driver fails on this shader, the other loads still work.
-    void build_window_pipelines()
-    {
-        for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE })
-            if (!window_pipelines[(size_t)op])
-                window_pipelines[(size_t)op] = build_pipeline(shaders::window_spv, sizeof(shaders::window_spv), (uint32_t)op);
     }
 
     // 'op': value of the constant OP of the shader, if it has one.
@@ -568,14 +482,46 @@ struct Gpu::Impl
         return pipeline;
     }
 
-    bool in_window(const Gpu_op op) const { return window && (op == Gpu_op::READ || op == Gpu_op::WRITE); }
+  public:
+    void prepare(const Gpu_kernel k) override
+    {
+#define BUILD(shader, ...) build_pipeline(shaders::shader##_spv, sizeof(shaders::shader##_spv), __VA_ARGS__)
+        const auto build = [&]
+        {
+            switch (k)
+            {
+                case Gpu_kernel::READ:
+                case Gpu_kernel::WRITE:
+                case Gpu_kernel::COPY:
+                    return BUILD(load, (uint32_t)k - (uint32_t)Gpu_kernel::READ);
+                case Gpu_kernel::WINDOW_READ:
+                case Gpu_kernel::WINDOW_WRITE:
+                    return BUILD(window, (uint32_t)k - (uint32_t)Gpu_kernel::WINDOW_READ);
+                case Gpu_kernel::CHASE:
+                    return BUILD(chase, {});
+                case Gpu_kernel::COMPUTE:
+                    return BUILD(compute, {});
+                default:
+                    return BUILD(message, (uint32_t)k - (uint32_t)Gpu_kernel::MESSAGE_VOLATILE);
+            }
+        };
+#undef BUILD
+        if (!pipelines[(size_t)k]) pipelines[(size_t)k] = build();
+    }
 
-    void record(const size_t slot, const Gpu_op op)
+    void record(const size_t slot, const Gpu_kernel kernel, const Kernel_args& args, const uint32_t launched) override
     {
         const VkCommandBuffer c = slots[slot].commands;
         const uint32_t query = 2 * (uint32_t)slot;
         const VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer()");
+        if (is_message(kernel)) // the CPU measures it, and nothing comes before it
+        {
+            bind(c, kernel, args);
+            vkCmdDispatch(c, launched, 1, 1);
+            check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
+            return;
+        }
         vkCmdResetQueryPool(c, queries, query, 2);
         // the previous launch must be over before this one starts, and before the clock is read
         VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -583,20 +529,13 @@ struct Gpu::Impl
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &barrier, 0, nullptr, 0, nullptr);
-        const bool small = in_window(op);
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE,
-                          reads ? chase_pipeline : (small ? window_pipelines : pipelines)[(size_t)op]);
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
-        const Push push{ (uint32_t)((small ? window : bytes) / vec4_size),
-                         reads ? reads : small ? steps : iterations,
-                         (uint32_t)(slot % parts * (bytes / vec4_size)) };
-        vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        bind(c, kernel, args);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries, query);
         // Asahi's driver writes a time at the end of a block of commands: without this barrier, the launch would be in
         // the same block, and the first time would be read after it
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &barrier, 0, nullptr, 0, nullptr);
-        vkCmdDispatch(c, reads ? 1 : groups, 1, 1);
+        vkCmdDispatch(c, launched, 1, 1);
         vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, query + 1);
         // the CPU may read the result once the fence is signalled
         barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -605,330 +544,60 @@ struct Gpu::Impl
         check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
     }
 
-    // The CPU and message.comp answer each other. No value if one of them does not see the messages of the other.
-    std::optional<double> exchange(const uint32_t op, volatile uint32_t* const data)
+    void submit(const size_t slot) override
     {
-        constexpr uint32_t answer = 64;      // index: 256 bytes further, another line in any cache
-        constexpr uint32_t looks = 1u << 20; // of the GPU, a fraction of a second
-        constexpr uint32_t stop = 0xffffffff;
-        constexpr double warm_up = 20e-3; // seconds, for the clock of the GPU to rise
-        constexpr int batches = 15, round_trips = 200;
-
-        if (!message_pipelines[op])
-            message_pipelines[op] = build_pipeline(shaders::message_spv, sizeof(shaders::message_spv), op);
-        data[0] = 0;
-        data[answer] = 0;
-        push_out();
-        chain = 1; // the data of the other kernels is gone
-
-        const VkCommandBuffer c = slots[0].commands;
-        const VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer()");
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, message_pipelines[op]);
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
-        const Push push{ answer, looks, 0 };
-        vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        vkCmdDispatch(c, 1, 1, 1);
-        check(vkEndCommandBuffer(c), "vkEndCommandBuffer()");
-        VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &c;
-        check(vkQueueSubmit(queue, 1, &submit, slots[0].fence), "vkQueueSubmit()");
-
-        uint32_t v = 0;
-        const auto answered = [&] // v + 1: the GPU has seen v
-        {
-            for (uint32_t i = 1; data[answer] != v + 1; i++)
-                if (i % 4096 == 0 && vkGetFenceStatus(device, slots[0].fence) == VK_SUCCESS) return data[answer] == v + 1;
-            return true;
-        };
-        const auto batch = [&]
-        {
-            for (int i = 0; i < round_trips; i++)
-            {
-                data[0] = ++v;
-                push_out();
-                if (!answered()) return false;
-            }
-            return true;
-        };
-        std::vector<double> times;
-        bool works = answered();
-        for (const double start = now_s(); works && now_s() < start + warm_up;)
-            works = batch();
-        while (works && times.size() < batches)
-        {
-            const double start = now_s();
-            works = batch();
-            times.push_back((now_s() - start) / (2. * round_trips));
-        }
-        data[0] = stop;
-        push_out();
-        check(vkWaitForFences(device, 1, &slots[0].fence, VK_TRUE, timeout_ns), "vkWaitForFences()");
-        check(vkResetFences(device, 1, &slots[0].fence), "vkResetFences()");
-        if (!works) return {};
-        return median(times);
+        VkSubmitInfo info{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        info.commandBufferCount = 1;
+        info.pCommandBuffers = &slots[slot].commands;
+        check(vkQueueSubmit(queue, 1, &info, slots[slot].fence), "vkQueueSubmit()");
     }
 
-    Run execute(const Gpu_op op, const size_t passes, const double seconds)
-    {
-        if (chain && !reads) // the other kernels need their data back
-        {
-            chain = 0;
-            execute(Gpu_op::WRITE, parts, 0.);
-        }
-        for (size_t s = 0; s < in_flight; s++)
-            record(s, op);
-        const uint64_t mask = info.timestamp_bits >= 64 ? ~0ull : (1ull << info.timestamp_bits) - 1;
-        uint64_t origin = 0;
-        std::vector<Pass> done;
-        const auto collect = [&](const size_t slot)
-        {
-            const VkResult r = vkWaitForFences(device, 1, &slots[slot].fence, VK_TRUE, timeout_ns);
-            if (r == VK_TIMEOUT)
-                throw std::runtime_error(std::string("the GPU kernel '") + gpu_op_name(op) +
-                                         "' is still running after " + std::to_string(timeout_ns / 1'000'000'000) +
-                                         " s");
-            check(r, "vkWaitForFences()");
-            check(vkResetFences(device, 1, &slots[slot].fence), "vkResetFences()");
-            uint64_t t[2];
-            check(vkGetQueryPoolResults(device, queries, 2 * (uint32_t)slot, 2, sizeof(t), t, sizeof(t[0]),
-                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
-                  "vkGetQueryPoolResults()");
-            if (done.empty()) origin = t[0];
-            const double tick = info.timestamp_period * 1e-9; // the counter wraps: only differences make sense
-            done.push_back({ (double)((t[0] - origin) & mask) * tick, (double)((t[1] - t[0]) & mask) * tick });
-        };
-        const double begin = now_s();
-        size_t submitted = 0;
-        while (passes ? submitted < passes : now_s() < begin + seconds)
-        {
-            const size_t slot = submitted % in_flight;
-            if (submitted >= in_flight) collect(slot);
-            VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-            submit.commandBufferCount = 1;
-            submit.pCommandBuffers = &slots[slot].commands;
-            check(vkQueueSubmit(queue, 1, &submit, slots[slot].fence), "vkQueueSubmit()");
-            submitted++;
-        }
-        while (done.size() < submitted)
-            collect(done.size() % in_flight);
+    bool over(const size_t slot) override { return vkGetFenceStatus(device, slots[slot].fence) == VK_SUCCESS; }
 
-        Run r;
-        r.seconds = done.back().start + done.back().seconds;
-        const double touched = in_window(op) ? (double)groups * group_size * steps * vec4_size : (double)bytes;
-        if (op != Gpu_op::COMPUTE) r.bytes = touched * (double)done.size();
-        r.passes.push_back(std::move(done));
-        return r;
+    bool finish(const size_t slot) override
+    {
+        const VkResult r = vkWaitForFences(device, 1, &slots[slot].fence, VK_TRUE, timeout_ns);
+        if (r == VK_TIMEOUT) return false;
+        check(r, "vkWaitForFences()");
+        check(vkResetFences(device, 1, &slots[slot].fence), "vkResetFences()");
+        return true;
+    }
+
+    Pass times(const size_t slot, const bool first) override
+    {
+        uint64_t t[2];
+        check(vkGetQueryPoolResults(device, queries, 2 * (uint32_t)slot, 2, sizeof(t), t, sizeof(t[0]),
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+              "vkGetQueryPoolResults()");
+        if (first) origin = t[0];
+        const uint64_t mask = info.timestamp_bits >= 64 ? ~0ull : (1ull << info.timestamp_bits) - 1;
+        const double tick = info.timestamp_period * 1e-9; // the counter wraps: only differences make sense
+        return { (double)((t[0] - origin) & mask) * tick, (double)((t[1] - t[0]) & mask) * tick };
+    }
+
+  private:
+    void bind(const VkCommandBuffer c, const Gpu_kernel kernel, const Kernel_args& args) const
+    {
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[(size_t)kernel]);
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(c, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
     }
 };
 
-Gpu::Gpu(const Gpu_info& info, const Gpu_options& options)
-  : impl(new Impl)
+std::unique_ptr<Gpu_device>
+open(const Gpu_info& wanted, const Gpu_options& options)
 {
-    impl->open(info, options.memory_type);
-    impl->allocate(options);
-    impl->build_pipelines();
-    impl->execute(Gpu_op::WRITE, impl->parts, 0.); // the memory now exists, with data that does not compress
-
-    // Launches that wait in a queue follow each other closely, at least sometimes: other programs may use the GPU
-    // between two of them. If a duration never comes near the time from one start to the next, the durations are wrong,
-    // and so would be every result. Very short launches are left out: the time between two of them does count.
-    const std::vector<Pass> passes = impl->execute(Gpu_op::WRITE, 30, 0.).passes[0];
-    std::vector<double> durations, periods;
-    for (size_t i = 1; i < passes.size(); i++)
-    {
-        durations.push_back(passes[i].seconds);
-        periods.push_back(passes[i].start - passes[i - 1].start);
-    }
-    const double closest = *std::min_element(periods.begin(), periods.end());
-    if (closest > 0.25e-3 && median(durations) < closest / 4.)
-        throw std::runtime_error("the driver of the GPU '" + impl->info.name + "' does not time its kernels correctly");
+    auto device = std::make_unique<Vulkan_device>();
+    device->open(wanted, options.memory_type);
+    device->allocate(options);
+    return device;
+}
 }
 
-Gpu::~Gpu() = default;
-
-Run
-Gpu::run(const Gpu_op op, const size_t passes)
+const Gpu_module&
+vulkan_module()
 {
-    if (!passes) throw std::invalid_argument("Gpu::run: 0 passes");
-    return impl->execute(op, passes, 0.);
-}
-
-Run
-Gpu::run_for(const Gpu_op op, const double seconds)
-{
-    if (!(seconds > 0.)) throw std::invalid_argument("Gpu::run_for: the duration must be positive");
-    return impl->execute(op, 0, seconds);
-}
-
-void
-Gpu::set_window(const size_t window, const size_t laps)
-{
-    const size_t block = group_size * vec4_size; // what a group touches at a time
-    const size_t rounded = (window + block - 1) / block * block;
-    if (rounded > all_bytes()) throw std::invalid_argument("Gpu::set_window: larger than the memory");
-    if (window && !laps) throw std::invalid_argument("Gpu::set_window: 0 laps");
-    if (window) impl->build_window_pipelines();
-    const double per_thread = (double)rounded * (double)laps / ((double)impl->groups * (double)block);
-    impl->window = rounded;
-    impl->steps = 4 * (uint32_t)std::clamp(std::ceil(per_thread / 4.), 1., 1e8); // the shader reads four at a time
-}
-
-size_t
-Gpu::window() const
-{
-    return impl->window;
-}
-
-std::optional<double>
-Gpu::latency(const size_t window)
-{
-    const size_t links = window / link_size;
-    if (links < 2 || window > all_bytes()) throw std::invalid_argument("Gpu::latency: no chain of this size");
-    if (!impl->chase_pipeline)
-        impl->chase_pipeline = impl->build_pipeline(shaders::chase_spv, sizeof(shaders::chase_spv));
-    if (impl->chain != links * link_size)
-    {
-        constexpr size_t words = link_size / sizeof(uint32_t);
-        const std::vector<uint32_t> next = random_cycle(links);
-        const auto fill = [&](void* const mapped)
-        {
-            for (size_t i = 0; i < links; i++)
-                ((uint32_t*)mapped)[i * words] = (uint32_t)(next[i] * words);
-        };
-        if (!impl->upload(links * link_size, fill)) return {};
-        impl->chain = links * link_size;
-    }
-    // Two passes, the first one only fills the caches. The small caches may be emptied between them: enough turns for that
-    // not to count. At most half a million reads, a fraction of a second: a driver stops a kernel that seems stuck.
-    impl->reads = (uint32_t)std::clamp<size_t>(16 * links, 1u << 14, 1u << 19);
-    Run r;
-    try
-    {
-        r = impl->execute(Gpu_op::COMPUTE, 2, 0.);
-    }
-    catch (...)
-    {
-        impl->reads = 0;
-        throw;
-    }
-    const double seconds = r.passes[0][1].seconds / impl->reads;
-    impl->reads = 0;
-    return seconds;
-}
-
-std::optional<double>
-Gpu::message_time()
-{
-    if (!impl->type.host_visible || !impl->type.host_coherent) return {};
-    struct Mapped
-    {
-        const Impl& impl;
-        volatile uint32_t* const data = (volatile uint32_t*)impl.map();
-        ~Mapped() { vkUnmapMemory(impl.device, impl.memory); }
-    } const mapped{ *impl };
-    for (const int op : { 0, 1, 2 }) // some caches of a GPU keep the old value, but not for all the ways to read it
-    {
-        if (impl->looks_with >= 0 && impl->looks_with != op) continue;
-        const auto seconds = impl->exchange((uint32_t)op, mapped.data);
-        if (!seconds) continue;
-        impl->looks_with = op;
-        return seconds;
-    }
-    return {};
-}
-
-std::string
-Gpu::message_read() const
-{
-    const char* const names[] = { "volatile", "atomic", "non-temporal" };
-    return impl->looks_with < 0 ? "" : names[impl->looks_with];
-}
-
-void
-Gpu::set_compute_iterations(const uint32_t n)
-{
-    impl->iterations = std::max(1u, n);
-}
-
-uint32_t
-Gpu::compute_iterations() const
-{
-    return impl->iterations;
-}
-
-bool
-Gpu::verify()
-{
-    if (!impl->type.host_visible) return false;
-    const float* const data = (const float*)impl->map();
-    const size_t n = impl->bytes / 16, half = n / 2, parts = impl->parts;
-    // the same formula as in shaders/load.comp; a prime step visits every group and every thread of a group
-    const auto expected = [](const size_t i) { return (float)i * 1.0001f + 1.f; };
-    std::string wrong;
-    const auto compare = [&](const char* const op, const size_t to, const size_t from, const size_t count)
-    {
-        const VkMappedMemoryRange range = impl->whole();
-        if (!impl->type.host_coherent)
-            check(vkInvalidateMappedMemoryRanges(impl->device, 1, &range), "vkInvalidateMappedMemoryRanges()");
-        for (size_t k = 0; k <= count && wrong.empty(); k += 997)
-        {
-            const size_t i = std::min(k, count - 1);
-            const float got = data[4 * (to + i)], want = expected(from + i);
-            if (std::fabs(got - want) > 1e-5f * want)
-                wrong = std::string("the GPU kernel '") + op + "' wrote " + std::to_string(got) + " instead of " +
-                        std::to_string(want) + " at index " + std::to_string(to + i);
-        }
-    };
-    const size_t window = impl->window;
-    const uint32_t steps = impl->steps;
-    impl->window = 0;
-    impl->execute(Gpu_op::WRITE, parts, 0.);
-    compare("write", 0, 0, n * parts);
-    impl->execute(Gpu_op::READ, parts, 0.);
-    compare("read", 0, 0, n * parts); // must leave the memory as it was
-    impl->execute(Gpu_op::COPY, parts, 0.);
-    for (size_t p = 0; p < parts; p++)
-        compare("copy", p * n + half, p * n, half);
-    if (window) // the copy has changed the second half: a window that reaches it must put the right values back
-    {
-        impl->window = window;
-        impl->steps = (uint32_t)((window / (group_size * vec4_size) + 3) / 4 * 4);
-        impl->execute(Gpu_op::WRITE, 1, 0.);
-        impl->execute(Gpu_op::READ, 1, 0.);
-        compare("write in a window", 0, 0, window / vec4_size);
-        impl->window = 0;
-    }
-    impl->execute(Gpu_op::WRITE, parts, 0.);
-    impl->window = window;
-    impl->steps = steps;
-    vkUnmapMemory(impl->device, impl->memory);
-    if (!wrong.empty()) throw std::runtime_error(wrong);
-    return true;
-}
-
-const Gpu_info&
-Gpu::info() const
-{
-    return impl->info;
-}
-
-size_t
-Gpu::bytes() const
-{
-    return impl->bytes;
-}
-
-size_t
-Gpu::all_bytes() const
-{
-    return impl->bytes * impl->parts;
-}
-
-const Gpu_memory_type&
-Gpu::memory_type() const
-{
-    return impl->type;
+    static const Gpu_module module{ Gpu_module::current, list, open };
+    return module;
 }
 }

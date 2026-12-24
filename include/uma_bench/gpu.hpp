@@ -1,4 +1,4 @@
-// The GPU side: finds the GPUs and runs a memory or arithmetic kernel on one of them, with Vulkan.
+// The GPU side: finds the GPUs and runs a memory or arithmetic kernel on one of them, with Vulkan, CUDA, HIP or SYCL.
 #pragma once
 
 #include <cstdint>
@@ -13,6 +13,20 @@
 
 namespace uma_bench
 {
+// Vulkan is part of the library. The others are modules beside it (libuma_bench_cuda.so...), loaded when they are needed.
+enum class Gpu_api
+{
+    VULKAN,
+    CUDA,
+    HIP,
+    SYCL
+};
+
+UMA_BENCH_EXPORT const char*
+to_string(Gpu_api api); // "vulkan", "cuda", "hip" or "sycl"
+
+// A kind of memory: a memory type of Vulkan, or a way to allocate with another API. The flags are those of Vulkan; for another
+// API, those that say the same thing.
 struct Gpu_memory_type
 {
     int index = 0;
@@ -27,8 +41,11 @@ struct Gpu_memory_type
     unsigned flags = 0;           // all the VkMemoryPropertyFlags, also those above
     bool ordinary = true;         // only the first four flags, which all the brands have
     bool usable = true;           // or a flag of AMD or NVIDIA that the driver lets us use. Not protected memory, for example
+    std::string call;             // how the API allocates it, e.g. "cudaMalloc"; empty with Vulkan
 
-    std::string name() const // "DEVICE_LOCAL|HOST_VISIBLE", or "none"
+    std::string name() const { return call.empty() ? vulkan_name() : call; }
+
+    std::string vulkan_name() const // "DEVICE_LOCAL|HOST_VISIBLE", or "none"
     {
         const std::pair<bool, const char*> all[] = { { device_local, "DEVICE_LOCAL" },
                                                      { host_visible, "HOST_VISIBLE" },
@@ -46,7 +63,8 @@ struct Gpu_memory_type
 
 struct Gpu_info
 {
-    int index = 0; // position in list_gpus()
+    Gpu_api api = Gpu_api::VULKAN;
+    int index = 0; // position in list_gpus(api)
     std::string name;
     std::string driver;
     bool integrated = false;
@@ -61,9 +79,13 @@ struct Gpu_info
     std::vector<Gpu_memory_type> memory_types;
 };
 
-// Every GPU that Vulkan sees, software ones excluded. Empty if there is none or if the library was built without Vulkan.
+// Every GPU that this API sees, software ones excluded. Empty if there is none or if the API is not there: see gpu_api_problem().
 UMA_BENCH_EXPORT std::vector<Gpu_info>
-list_gpus();
+list_gpus(Gpu_api api = Gpu_api::VULKAN);
+
+// Why nothing can be done with this API: it was not built, or a library of the vendor is missing. Empty if it is there.
+UMA_BENCH_EXPORT std::string
+gpu_api_problem(Gpu_api api);
 
 enum class Gpu_op
 {
@@ -115,7 +137,8 @@ class UMA_BENCH_EXPORT Gpu
 
     // Seconds for a message to go from the calling thread to a thread of the GPU, or back: half a round trip. The kernel
     // runs all along, its launch does not count. Pin the thread first. No value if the CPU cannot write in this memory
-    // without a flush, or if one of the two does not see what the other one writes: Vulkan does not promise it.
+    // without a flush, or if one of the two does not see what the other one writes: Vulkan does not promise it. Nor do the
+    // other APIs, but for some of their memories.
     std::optional<double> message_time();
     std::string message_read() const; // how the GPU sees them: "volatile", "atomic" or "non-temporal"; empty: not at all, or
                                       // not tried yet

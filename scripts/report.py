@@ -107,8 +107,10 @@ def cache_results(folder, machine):
       falls after it. If it does not fall at all, it is no cache: the latency also grows with the translation of addresses.
       And a single type of cores is not enough: a system cache is behind all of them;
     - found in the latency, the last one of cores for which the firmware lists no L3 is the L3 of the others if it is as
-      large (the E-cores of the CIX P1, which have no L2).
-    - found in the latency of a GPU, a level with the bandwidth of the next one and almost its latency is a part of it.
+      large (the E-cores of the CIX P1, which have no L2);
+    - found in the latency of a GPU, a level with the bandwidth of the next one and almost its latency is a part of it;
+    - found in the bandwidth only, after the caches that the latency found on the same cores, a step is no cache: the
+      latency goes as far, and would show it too (the ~48 MB of the E-cores of the CIX P1).
     What remains there may be a system cache, unless it is as large as the L3 of the CPU: this is then the same cache, or no
     cache at all, but nothing shows two of them (GPU_IN_L3: the same one, so a level of the GPU too). There is only one
     system cache in a machine: if the sizes do not agree, the clearest fall is kept. If its size is published
@@ -163,6 +165,11 @@ def cache_results(folder, machine):
                  0.5 <= s["bytes"] / step["bytes"] <= 2]
         if step.get("size") == "latency" and step["device"] != "gpu" and not alike and "verdict" not in step:
             step["verdict"] = "not kept: only this type of cores sees it"
+    for step in steps:
+        mine = levels.get(step["device"], [])
+        if step["device"] != "gpu" and "size" not in step and "verdict" not in step and mine and \
+                all(c["size"] == "latency" for c in mine):
+            step["verdict"] = "not a cache: the latency shows none of this size"
     size = next((size for name, size in SYSTEM_CACHES.items() if name in machine["cpu_model"]), None)
     for step in steps:
         if size and "verdict" not in step and not 0.5 <= step["bytes"] / size <= 2:

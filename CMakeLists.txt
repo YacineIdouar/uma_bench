@@ -12,7 +12,10 @@ else()
 endif()
 
 option(BUILD_SHARED_LIBS "Build a shared library instead of a static one" OFF)
-option(UMA_BENCH_VULKAN "Build the GPU side (needs Vulkan and glslc)" ON)
+option(UMA_BENCH_VULKAN "Build the GPU side with Vulkan (needs glslc)" ON)
+option(UMA_BENCH_CUDA "Build the same GPU kernels with CUDA (needs nvcc)" OFF)
+option(UMA_BENCH_HIP "Build the same GPU kernels with HIP (needs hipcc)" OFF)
+option(UMA_BENCH_SYCL "Build the same GPU kernels with SYCL (needs icpx, or a clang++ with SYCL)" OFF)
 option(UMA_BENCH_TOOLS "Build the 'uma-bench' program" ${top_level})
 option(UMA_BENCH_TESTS "Build the tests" ${top_level})
 
@@ -49,6 +52,7 @@ add_library(uma_bench
     src/benchmarks_memories.cpp
     src/counters.cpp
     src/cpu_load.cpp
+    src/gpu.cpp
     src/machine.cpp
     src/perf_events.cpp
     src/results.cpp
@@ -68,7 +72,8 @@ set_target_properties(uma_bench uma_bench_kernels PROPERTIES
     POSITION_INDEPENDENT_CODE ON) # so that the static library can go into a shared one
 target_compile_options(uma_bench PRIVATE -Wall -Wextra)
 target_compile_options(uma_bench_kernels PRIVATE -Wall -Wextra)
-target_compile_definitions(uma_bench PRIVATE UMA_BENCH_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(uma_bench PRIVATE UMA_BENCH_VERSION="${PROJECT_VERSION}"
+                                             UMA_BENCH_LIBDIR="${CMAKE_INSTALL_LIBDIR}")
 
 set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
 generate_export_header(uma_bench EXPORT_FILE_NAME ${generated}/uma_bench/export.hpp)
@@ -81,11 +86,12 @@ target_include_directories(uma_bench
            $<BUILD_INTERFACE:${generated}>
            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE src)
-target_link_libraries(uma_bench PRIVATE Threads::Threads PkgConfig::hwloc)
+target_link_libraries(uma_bench PRIVATE Threads::Threads PkgConfig::hwloc ${CMAKE_DL_LIBS})
 
 if(UMA_BENCH_VULKAN)
     find_package(Vulkan REQUIRED COMPONENTS glslc)
     target_link_libraries(uma_bench PRIVATE Vulkan::Vulkan)
+    target_compile_definitions(uma_bench PRIVATE UMA_BENCH_HAS_VULKAN)
     target_sources(uma_bench PRIVATE src/gpu_vulkan.cpp)
     # Vulkan structures are written { sType }: the other fields are zero, which is what Vulkan wants
     set_source_files_properties(src/gpu_vulkan.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
@@ -102,8 +108,49 @@ if(UMA_BENCH_VULKAN)
         target_sources(uma_bench PRIVATE ${header})
     endforeach()
     target_include_directories(uma_bench PRIVATE ${generated})
-else()
-    target_sources(uma_bench PRIVATE src/gpu_none.cpp)
+endif()
+
+# The other APIs: each one is a module, a single source file that the compiler of the vendor turns into a shared library. The
+# library opens it when it is asked for this API: the program also works on a machine without it, and nobody links with it.
+function(uma_bench_gpu_module api source) # then the command, without the common options and the source
+    set(module ${PROJECT_BINARY_DIR}/libuma_bench_${api}.so)
+    set(sources ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    separate_arguments(more UNIX_COMMAND "${UMA_BENCH_${api}_FLAGS}")
+    add_custom_command(OUTPUT ${module}
+        COMMAND ${ARGN} -std=c++17 -O3 -shared -DUMA_BENCH_STATIC_DEFINE -I${CMAKE_CURRENT_SOURCE_DIR}/include
+                -I${generated} -I${sources} ${more} ${sources}/${source} -o ${module} ${UMA_BENCH_${api}_LIBS}
+        DEPENDS ${sources}/${source} ${sources}/gpu_device.hpp ${sources}/gpu_kernels.hpp ${sources}/gpu_cuda_hip.hpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/uma_bench/gpu.hpp
+        COMMENT "Building the ${api} module" VERBATIM)
+    add_custom_target(uma_bench_${api} ALL DEPENDS ${module})
+    install(PROGRAMS ${module} DESTINATION ${CMAKE_INSTALL_LIBDIR}/uma_bench)
+endfunction()
+
+if(UMA_BENCH_CUDA)
+    find_program(UMA_BENCH_NVCC nvcc HINTS $ENV{CUDA_PATH}/bin PATHS /opt/cuda/bin /usr/local/cuda/bin REQUIRED)
+    set(UMA_BENCH_cuda_FLAGS "" CACHE STRING "More options for nvcc")
+    set(UMA_BENCH_cuda_LIBS -lcuda)
+    uma_bench_gpu_module(cuda gpu_cuda.cu ${UMA_BENCH_NVCC} -Xcompiler -fPIC,-Wall)
+endif()
+if(UMA_BENCH_HIP)
+    find_program(UMA_BENCH_HIPCC hipcc HINTS $ENV{ROCM_PATH}/bin PATHS /opt/rocm/bin REQUIRED)
+    set(UMA_BENCH_hip_FLAGS "" CACHE STRING "More options for hipcc, e.g. --offload-arch=gfx1150 to build for another machine")
+    uma_bench_gpu_module(hip gpu_hip.cpp ${UMA_BENCH_HIPCC} -fPIC)
+endif()
+if(UMA_BENCH_SYCL)
+    find_program(UMA_BENCH_SYCL_COMPILER icpx PATHS /opt/intel/oneapi/compiler/latest/bin REQUIRED)
+    set(UMA_BENCH_sycl_FLAGS "" CACHE STRING "More options for the SYCL compiler, e.g. -fsycl-targets=nvptx64-nvidia-cuda")
+    # icpx changes the arithmetic by default. Its library is not where the system looks for them: the module says where it is
+    execute_process(COMMAND ${UMA_BENCH_SYCL_COMPILER} -print-file-name=libsycl.so
+                    OUTPUT_VARIABLE libsycl OUTPUT_STRIP_TRAILING_WHITESPACE)
+    get_filename_component(sycl_folder "${libsycl}" DIRECTORY)
+    find_library(UMA_BENCH_ZE_LOADER ze_loader) # for the kinds of memory that only Level Zero has
+    find_path(UMA_BENCH_ZE_INCLUDE level_zero/ze_api.h)
+    if(UMA_BENCH_ZE_LOADER AND UMA_BENCH_ZE_INCLUDE)
+        set(UMA_BENCH_sycl_LIBS ${UMA_BENCH_ZE_LOADER} -DUMA_BENCH_LEVEL_ZERO)
+    endif()
+    uma_bench_gpu_module(sycl gpu_sycl.cpp ${UMA_BENCH_SYCL_COMPILER} -fsycl -ffp-model=precise -fPIC
+                         -Wl,-rpath,${sycl_folder})
 endif()
 
 # ------------------------------------------------------------------------------------------------------------ program

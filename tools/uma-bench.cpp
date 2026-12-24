@@ -32,7 +32,9 @@ Commands
 
 Options
   --out DIR     where to write the results (default: results/<machine>)
-  --gpu NAME    render node, e.g. renderD128 (default: the first integrated GPU)
+  --api NAME    how to run the GPU kernels: vulkan (default), cuda, hip or sycl. The last three must have been built, see
+                README.md. Their results go to results/<machine>/<api>
+  --gpu NAME    render node, e.g. renderD128 (default: the first integrated GPU, or else the first one that --api finds)
   --no-gpu      CPU only
   --drift S     settle: seconds of full load, 0 for none (default: 30)
   --latency     caches: measure the latency everywhere, also where the sizes are declared
@@ -42,6 +44,7 @@ Options
 struct Options
 {
     std::string command, out, gpu;
+    Gpu_api api = Gpu_api::VULKAN;
     bool use_gpu = true, quick = false, latency = false;
     double drift = 30.;
     bool drift_given = false;
@@ -65,6 +68,18 @@ parse(const int argc, char** const argv)
             o.out = value();
         else if (name == "--gpu")
             o.gpu = value();
+        else if (name == "--api")
+        {
+            const std::string v = value();
+            bool known = false;
+            for (const Gpu_api a : { Gpu_api::VULKAN, Gpu_api::CUDA, Gpu_api::HIP, Gpu_api::SYCL })
+                if (v == to_string(a))
+                {
+                    o.api = a;
+                    known = true;
+                }
+            if (!known) throw std::invalid_argument("--api: '" + v + "' is not vulkan, cuda, hip or sycl");
+        }
         else if (name == "--no-gpu")
             o.use_gpu = false;
         else if (name == "--quick")
@@ -98,6 +113,13 @@ choose(const std::vector<Gpu_info>& gpus, const Options& o)
     if (!o.use_gpu) return nullptr;
     for (const auto& g : gpus)
         if (o.gpu.empty() ? g.integrated : g.render_node == o.gpu) return &g;
+    if (o.api != Gpu_api::VULKAN) // asked for: without a GPU, there is nothing to do
+    {
+        if (o.gpu.empty() && !gpus.empty()) return &gpus[0];
+        const std::string problem = gpu_api_problem(o.api);
+        if (!problem.empty()) throw std::runtime_error(problem);
+        if (gpus.empty()) throw std::runtime_error(std::string("no GPU for --api ") + to_string(o.api));
+    }
     if (o.gpu.empty()) return nullptr;
     throw std::invalid_argument("no GPU on " + o.gpu);
 }
@@ -126,10 +148,12 @@ struct Session
     Options options;
     Topology topology = Topology::detect();
     Machine machine = Machine::detect(topology);
-    std::vector<Gpu_info> gpus = options.use_gpu ? list_gpus() : std::vector<Gpu_info>{};
+    std::vector<Gpu_info> gpus = options.use_gpu ? list_gpus(options.api) : std::vector<Gpu_info>{};
     const Gpu_info* chosen = choose(gpus, options);
     std::unique_ptr<Gpu> gpu;
-    std::string dir = options.out.empty() ? "results/" + machine.name : options.out;
+    std::string dir = !options.out.empty() ? options.out
+                                           : "results/" + machine.name +
+                                               (options.api == Gpu_api::VULKAN ? "" : std::string("/") + to_string(options.api));
     Progress progress = [](const std::string& text) { std::cerr << "  ... " << text << std::endl; };
 
     explicit Session(const Options& o)
@@ -138,7 +162,17 @@ struct Session
         std::filesystem::create_directories(dir);
     }
 
-    Settings settings() const { return current_settings(topology, chosen ? chosen->render_node : ""); }
+    Settings settings() const
+    {
+        Settings all = current_settings(topology, chosen ? chosen->render_node : "");
+        if (chosen)
+        {
+            all.emplace_back("gpu", chosen->name);
+            all.emplace_back("gpu_render_node", chosen->render_node); // the APIs do not give the same name to a GPU
+            all.emplace_back("gpu_api", to_string(chosen->api));
+        }
+        return all;
+    }
 
     // The settings of a run and the traffic of the other programs just before it. To be saved with the results, not before:
     // an interrupted run must not leave its conditions next to older results.
@@ -160,6 +194,24 @@ struct Session
     {
         if (chosen && !gpu) gpu.reset(new Gpu(*chosen));
         return gpu.get();
+    }
+
+    // The usual memory of CUDA, HIP and SYCL is not for the CPU: the same kernels are checked in one that it can read.
+    bool verify_elsewhere() const
+    {
+        for (const auto& t : chosen->memory_types)
+            if (t.usable && t.host_visible)
+                try
+                {
+                    Gpu_options small;
+                    small.bytes = 16u << 20;
+                    small.memory_type = t.index;
+                    return Gpu(*chosen, small).verify();
+                }
+                catch (const std::invalid_argument&) // this GPU does not have it: the next one
+                {
+                }
+        return false;
     }
 
     void inventory()
@@ -184,7 +236,7 @@ struct Session
         for (const auto& c : counters.status())
             std::printf("  counter %-14s %s\n", c.name.c_str(), c.status.c_str());
         std::fflush(stdout);
-        if (Gpu* const g = open_gpu()) std::printf("  GPU kernels: %s\n", g->verify() ? "ok" : "cannot be checked");
+        if (Gpu* const g = open_gpu()) std::printf("  GPU kernels: %s\n", g->verify() || verify_elsewhere() ? "ok" : "cannot be checked");
 
         const Neighbours n = measure_neighbours(topology, progress);
         n.save(dir);
@@ -200,6 +252,9 @@ struct Session
         const Gpu_neighbours g = measure_gpu_neighbours(topology, *chosen, progress);
         g.save(dir);
         std::printf("\nMessage between a CPU and a thread of the GPU, ns\n");
+        for (const auto& k : g.kinds)
+            std::printf("  %2d  %-60s %s\n", k.memory.index, k.memory.name().c_str(),
+                        k.ns ? (text(k.ns, 0) + " ns, " + k.read + " reads").c_str() : "no answer");
         if (g.rows.empty())
         {
             std::printf("  not measured: in no memory do the CPU and a running kernel see what the other one writes\n");

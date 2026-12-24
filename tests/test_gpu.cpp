@@ -1,4 +1,5 @@
-// The GPU kernels write what they should, and their times make sense. Skipped without an integrated GPU.
+// The GPU kernels write what they should, and their times make sense, with the API of the first argument (default: vulkan).
+// Skipped without a GPU for it. With Vulkan, only an integrated one will do; the others also take a graphics card.
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -16,21 +17,30 @@ step(const char* const what)
 }
 
 int
-main()
+main(const int argc, char** const argv)
 {
+    Gpu_api api = Gpu_api::VULKAN;
+    for (const Gpu_api a : { Gpu_api::CUDA, Gpu_api::HIP, Gpu_api::SYCL })
+        if (argc > 1 && std::string(argv[1]) == to_string(a)) api = a;
+    CHECK(argc < 2 || std::string(argv[1]) == to_string(api));
     step("list of the GPUs");
     const Gpu_info* chosen = nullptr;
-    const auto gpus = list_gpus();
+    const auto gpus = list_gpus(api);
+    CHECK(gpus.empty() || gpu_api_problem(api).empty());
     for (const auto& g : gpus)
         if (g.integrated && !chosen) chosen = &g;
+    if (!chosen && !gpus.empty() && api != Gpu_api::VULKAN) chosen = &gpus[0];
     if (!chosen)
     {
         Gpu_info invented;
+        invented.api = api;
         invented.name = "none";
         CHECK_THROWS(Gpu(invented));
-        std::puts("no integrated GPU: test skipped");
+        std::printf("no GPU for %s: test skipped. %s\n", to_string(api), gpu_api_problem(api).c_str());
         return failures ? 1 : skipped;
     }
+    step((chosen->name + ", " + chosen->driver + ", " + chosen->render_node + " " + chosen->pci).c_str());
+    CHECK(chosen->api == api);
     CHECK(chosen->timestamp_bits > 0 && chosen->timestamp_period > 0. && !chosen->memory_types.empty());
 
     for (const unsigned groups : { 1u, 37u, 1024u }) // 37: the last turn of the loop is not complete
@@ -119,8 +129,12 @@ main()
             CHECK(gpu.memory_type().index == type.index && gpu.verify() == type.host_visible);
             const auto near = gpu.latency(16u << 10), far = gpu.latency(gpu.all_bytes());
             CHECK(near && far && *near > 1e-9 && *near < 1e-4);
-            // a wrong chain would stay in the L1; without any cache, the two are the same
-            if (near && far && !type.device_uncached) CHECK(*far > 1.2 * *near);
+            // a wrong chain would stay in the L1. Without any cache, the two are the same: a graphics card has none for the
+            // memory of the CPU
+            if (near && far && !type.device_uncached && (type.device_local || chosen->integrated)) CHECK(*far > 1.2 * *near);
+            if (near && far)
+                std::fprintf(stderr, "  %.0f ns in 16 KB, %.0f ns in %zu MB, read at %.1f GB/s\n", *near * 1e9, *far * 1e9,
+                             gpu.all_bytes() >> 20, gpu.run(Gpu_op::READ, 40).bytes_per_second() * 1e-9);
         }
         catch (const std::invalid_argument& e) // some memories are not for buffers
         {
