@@ -27,7 +27,7 @@ Commands
   caches      B3: read and write bandwidth of each cache level of the CPU and of the GPU; the sizes that nothing declares
               are found with the latency (2 min)
   memory      B3: the same measures of the GPU on each kind of memory that its driver has (cached by the CPU or not...), to
-              compare them (1 min for each kind: an integrated GPU often has 3 or 4)
+              compare them (1 min for each kind: 3 or 4 on most integrated GPUs, 8 on those of AMD)
   all         the six of them
 
 Options

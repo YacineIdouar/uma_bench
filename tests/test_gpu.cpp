@@ -82,7 +82,7 @@ main()
         small.bytes = 16u << 20;
         small.memory_type = type.index;
         step(("memory " + std::to_string(type.index) + ", " + type.name()).c_str());
-        if (!type.ordinary)
+        if (!type.usable)
         {
             CHECK_THROWS(Gpu(*chosen, small));
             continue;
@@ -92,7 +92,9 @@ main()
             Gpu gpu(*chosen, small);
             CHECK(gpu.memory_type().index == type.index && gpu.verify() == type.host_visible);
             const auto near = gpu.latency(16u << 10), far = gpu.latency(gpu.all_bytes());
-            CHECK(near && far && *near > 1e-9 && *near < 1e-4 && *far > 1.2 * *near); // a wrong chain would stay in the L1
+            CHECK(near && far && *near > 1e-9 && *near < 1e-4);
+            // a wrong chain would stay in the L1; without any cache, the two are the same
+            if (near && far && !type.device_uncached) CHECK(*far > 1.2 * *near);
         }
         catch (const std::invalid_argument& e) // some memories are not for buffers
         {
@@ -101,6 +103,7 @@ main()
     }
     step("loads on the default memory");
     Gpu gpu(*chosen);
+    CHECK(gpu.memory_type().ordinary);
     for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
     {
         const Run r = gpu.run(op, 10);

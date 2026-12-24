@@ -22,7 +22,7 @@ measure_gpu_memories(const Topology& topology, const Gpu_info& info, const Memor
     for (const auto& type : info.memory_types)
     {
         const auto& known = result.memories;
-        if (!type.ordinary || std::any_of(known.begin(), known.end(), [&](const auto& k) { return k.flags == type.flags; }))
+        if (!type.usable || std::any_of(known.begin(), known.end(), [&](const auto& k) { return k.flags == type.flags; }))
             continue;
         try
         {

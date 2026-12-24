@@ -21,15 +21,22 @@ struct Gpu_memory_type
     bool host_visible = false;
     bool host_coherent = false;
     bool host_cached = false;
-    unsigned flags = 0;   // all the VkMemoryPropertyFlags, also those above
-    bool ordinary = true; // no other flag than those above: protected memory, or AMD's uncached one, need more than this
+    bool device_coherent = false; // AMD: the threads of the GPU see the writes of each other without a barrier
+    bool device_uncached = false; // AMD: the GPU does not cache it, like the fine-grained memory of HIP
+    bool rdma_capable = false;    // NVIDIA: other devices can access it directly
+    unsigned flags = 0;           // all the VkMemoryPropertyFlags, also those above
+    bool ordinary = true;         // only the first four flags, which all the brands have
+    bool usable = true;           // or a flag of AMD or NVIDIA that the driver lets us use. Not protected memory, for example
 
     std::string name() const // "DEVICE_LOCAL|HOST_VISIBLE", or "none"
     {
         const std::pair<bool, const char*> all[] = { { device_local, "DEVICE_LOCAL" },
                                                      { host_visible, "HOST_VISIBLE" },
                                                      { host_coherent, "HOST_COHERENT" },
-                                                     { host_cached, "HOST_CACHED" } };
+                                                     { host_cached, "HOST_CACHED" },
+                                                     { device_coherent, "DEVICE_COHERENT_AMD" },
+                                                     { device_uncached, "DEVICE_UNCACHED_AMD" },
+                                                     { rdma_capable, "RDMA_CAPABLE_NV" } };
         std::string s;
         for (const auto& [set, flag] : all)
             if (set) s += (s.empty() ? "" : "|") + std::string(flag);
@@ -78,7 +85,8 @@ struct Gpu_options
     unsigned parts = 4; // the passes take turns on this many such memories, so that a large system cache does not
                         // hold what comes next. At most 4; fewer if the driver or the memory does not allow it
     unsigned groups = 1024;    // work groups of 64 threads
-    int memory_type = -1;      // index of a Gpu_memory_type; -1: local to the GPU, and visible to the CPU if possible
+    int memory_type = -1;      // index of a usable Gpu_memory_type; -1: an ordinary one, local to the GPU, and visible to
+                               // the CPU if possible
 };
 
 class UMA_BENCH_EXPORT Gpu

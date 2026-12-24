@@ -30,6 +30,12 @@ check(const VkResult r, const char* const what)
     if (r != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan: ") + what + " failed (" + std::to_string(r) + ")");
 }
 
+constexpr VkMemoryPropertyFlags common_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+constexpr VkMemoryPropertyFlags amd_flags =
+  VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+constexpr VkMemoryPropertyFlags nvidia_flags = VK_MEMORY_PROPERTY_RDMA_CAPABLE_BIT_NV;
+
 struct Instance
 {
     VkInstance handle = VK_NULL_HANDLE;
@@ -137,6 +143,20 @@ describe(const VkPhysicalDevice device, const int index)
     g.timestamp_period = p.limits.timestampPeriod;
     g.timestamp_bits = family >= 0 ? families[(size_t)family].timestampValidBits : 0;
 
+    // the memories with a flag of AMD or NVIDIA need a feature: see open()
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD amd{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD };
+    VkPhysicalDeviceExternalMemoryRDMAFeaturesNV nvidia{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_RDMA_FEATURES_NV };
+    VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    if (has(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME)) features.pNext = &amd;
+    if (has(VK_NV_EXTERNAL_MEMORY_RDMA_EXTENSION_NAME))
+    {
+        nvidia.pNext = features.pNext;
+        features.pNext = &nvidia;
+    }
+    if (features.pNext) vkGetPhysicalDeviceFeatures2(device, &features);
+    const VkMemoryPropertyFlags usable =
+      common_flags | (amd.deviceCoherentMemory ? amd_flags : 0) | (nvidia.externalMemoryRDMA ? nvidia_flags : 0);
+
     VkPhysicalDeviceMemoryProperties memory;
     vkGetPhysicalDeviceMemoryProperties(device, &memory);
     for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
@@ -150,8 +170,11 @@ describe(const VkPhysicalDevice device, const int index)
         t.host_coherent = f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         t.host_cached = f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         t.flags = f;
-        t.ordinary = !(f & ~(VkMemoryPropertyFlags)(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
+        t.device_coherent = f & VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD;
+        t.device_uncached = f & VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+        t.rdma_capable = f & VK_MEMORY_PROPERTY_RDMA_CAPABLE_BIT_NV;
+        t.ordinary = !(f & ~common_flags);
+        t.usable = !(f & ~usable);
         g.memory_types.push_back(t);
     }
     return g;
@@ -261,7 +284,9 @@ struct Gpu::Impl
         vkDestroyDevice(device, nullptr);
     }
 
-    void open(const Gpu_info& wanted)
+    // 'memory_type': see Gpu_options. Its flags may need an extension, which is only enabled then: the other memories are
+    // measured on a device without it.
+    void open(const Gpu_info& wanted, const int memory_type)
     {
         int index = 0;
         for (const VkPhysicalDevice d : instance.devices())
@@ -284,6 +309,27 @@ struct Gpu::Impl
         VkDeviceCreateInfo device_info{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
         device_info.queueCreateInfoCount = 1;
         device_info.pQueueCreateInfos = &queue_info;
+        unsigned flags = 0;
+        for (const auto& t : info.memory_types)
+            if (t.index == memory_type && t.usable) flags = t.flags;
+        VkPhysicalDeviceCoherentMemoryFeaturesAMD amd{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD };
+        amd.deviceCoherentMemory = VK_TRUE;
+        VkPhysicalDeviceExternalMemoryRDMAFeaturesNV nvidia{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_RDMA_FEATURES_NV };
+        nvidia.externalMemoryRDMA = VK_TRUE;
+        std::vector<const char*> extensions;
+        if (flags & amd_flags)
+        {
+            extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+            device_info.pNext = &amd;
+        }
+        if (flags & nvidia_flags)
+        {
+            extensions.push_back(VK_NV_EXTERNAL_MEMORY_RDMA_EXTENSION_NAME);
+            nvidia.pNext = const_cast<void*>(device_info.pNext);
+            device_info.pNext = &nvidia;
+        }
+        device_info.enabledExtensionCount = (uint32_t)extensions.size();
+        device_info.ppEnabledExtensionNames = extensions.data();
         check(vkCreateDevice(physical, &device_info, nullptr, &device), "vkCreateDevice()");
         vkGetDeviceQueue(device, queue_info.queueFamilyIndex, 0, &queue);
 
@@ -333,8 +379,8 @@ struct Gpu::Impl
         int best = -1, best_score = -1;
         for (const auto& t : info.memory_types)
         {
-            if (!(needs.memoryTypeBits & (1u << t.index)) || !t.ordinary) continue;
-            if (o.memory_type >= 0 && o.memory_type != t.index) continue;
+            if (!(needs.memoryTypeBits & (1u << t.index))) continue;
+            if (o.memory_type < 0 ? !t.ordinary : o.memory_type != t.index || !t.usable) continue;
             const int score = 4 * t.device_local + 2 * (t.host_visible && t.host_coherent) + !t.host_cached;
             if (score > best_score)
             {
@@ -597,7 +643,7 @@ struct Gpu::Impl
 Gpu::Gpu(const Gpu_info& info, const Gpu_options& options)
   : impl(new Impl)
 {
-    impl->open(info);
+    impl->open(info, options.memory_type);
     impl->allocate(options);
     impl->build_pipelines();
     impl->execute(Gpu_op::WRITE, impl->parts, 0.); // the memory now exists, with data that does not compress
