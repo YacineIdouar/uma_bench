@@ -46,6 +46,21 @@ load(Vec4* const data, const Kernel_args a, const Thread t)
         for (uint32_t i = first; i < end; i += stride)
             data[i] = value(i);
     }
+    else if constexpr (K == Gpu_kernel::READ2_WRITE || K == Gpu_kernel::READ_WRITE2)
+    {
+        const uint32_t third = a.n / 3;
+        for (uint32_t i = first; i < a.base + third; i += stride)
+        {
+            const Vec4 x = data[i];
+            if constexpr (K == Gpu_kernel::READ2_WRITE)
+                data[i + 2 * third] = (x + data[i + third]) * 0.5f;
+            else
+            {
+                data[i + third] = x;
+                data[i + 2 * third] = x * 0.5f;
+            }
+        }
+    }
     else
     {
         const uint32_t half = a.n / 2;
@@ -112,7 +127,7 @@ window(Vec4* const data, const Kernel_args a, const Thread t)
 KERNEL_CODE void
 chase(uint32_t* const data, const Kernel_args a)
 {
-    uint32_t i = 0;
+    uint32_t i = data[1];
     for (uint32_t k = 0; k < a.iterations; k++)
     {
         KEEP_VECTOR(i);

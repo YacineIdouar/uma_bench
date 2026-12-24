@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(uma_bench VERSION 0.1.0 LANGUAGES CXX
+project(uma_bench VERSION 0.2.0 LANGUAGES CXX
         DESCRIPTION "Micro-benchmarks to characterize how a CPU and a GPU share the memory bandwidth")
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
@@ -16,6 +16,7 @@ option(UMA_BENCH_VULKAN "Build the GPU side with Vulkan (needs glslc)" ON)
 option(UMA_BENCH_CUDA "Build the same GPU kernels with CUDA (needs nvcc)" OFF)
 option(UMA_BENCH_HIP "Build the same GPU kernels with HIP (needs hipcc)" OFF)
 option(UMA_BENCH_SYCL "Build the same GPU kernels with SYCL (needs icpx, or a clang++ with SYCL)" OFF)
+option(UMA_BENCH_PYTHON "Build the optional Python experiment module (pybind11)" OFF)
 option(UMA_BENCH_TOOLS "Build the 'uma-bench' program" ${top_level})
 option(UMA_BENCH_TESTS "Build the tests" ${top_level})
 
@@ -50,6 +51,9 @@ add_library(uma_bench
     src/benchmarks_caches.cpp
     src/benchmarks_latency.cpp
     src/benchmarks_memories.cpp
+    src/experiment.cpp
+    src/saturation.cpp
+    src/contention.cpp
     src/counters.cpp
     src/cpu_load.cpp
     src/gpu.cpp
@@ -76,6 +80,14 @@ target_compile_definitions(uma_bench PRIVATE UMA_BENCH_VERSION="${PROJECT_VERSIO
                                              UMA_BENCH_LIBDIR="${CMAKE_INSTALL_LIBDIR}")
 
 set(generated ${CMAKE_CURRENT_BINARY_DIR}/generated)
+add_custom_target(uma_bench_revision
+    COMMAND ${CMAKE_COMMAND} -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR} -DOUTPUT=${generated}/revision.hpp
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/revision.cmake
+    BYPRODUCTS ${generated}/revision.hpp VERBATIM)
+add_dependencies(uma_bench uma_bench_revision)
+string(TOUPPER "${CMAKE_BUILD_TYPE}" build_type)
+file(CONFIGURE OUTPUT "${generated}/build_flags.hpp" CONTENT
+    "#define UMA_BENCH_BUILD_FLAGS R\"flags(@CMAKE_CXX_FLAGS@ ${CMAKE_CXX_FLAGS_${build_type}})flags\"\n" @ONLY)
 generate_export_header(uma_bench EXPORT_FILE_NAME ${generated}/uma_bench/export.hpp)
 if(NOT BUILD_SHARED_LIBS)
     target_compile_definitions(uma_bench PUBLIC UMA_BENCH_STATIC_DEFINE)
@@ -185,6 +197,16 @@ if(top_level)
     set(CPACK_GENERATOR TGZ)
     set(CPACK_PACKAGE_FILE_NAME "uma_bench-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
     include(CPack)
+endif()
+
+if(UMA_BENCH_PYTHON)
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter Development.Module)
+    set(PYBIND11_FINDPYTHON ON)
+    find_package(pybind11 CONFIG REQUIRED)
+    pybind11_add_module(uma_bench_python NO_EXTRAS python/module.cpp)
+    target_link_libraries(uma_bench_python PRIVATE uma_bench::uma_bench)
+    set_target_properties(uma_bench_python PROPERTIES OUTPUT_NAME uma_bench INSTALL_RPATH "$ORIGIN/../..")
+    install(TARGETS uma_bench_python LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages)
 endif()
 
 if(UMA_BENCH_TESTS)

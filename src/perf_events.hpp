@@ -19,7 +19,7 @@ read_number(const std::string& path);
 class Pmu_event
 {
     std::vector<int> fds;
-    double scale = 1.;
+    std::vector<double> scales;
     std::string status_;
 
   public:

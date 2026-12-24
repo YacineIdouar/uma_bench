@@ -1,6 +1,8 @@
 // Command line of the library: runs a benchmark, prints a summary, writes the result files.
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -28,7 +30,12 @@ Commands
               are found with the latency (2 min)
   memory      B3: the same measures of the GPU on each kind of memory that its driver has (cached by the CPU or not...), to
               compare them (1 min for each kind: 3 or 4 on most integrated GPUs, 8 on those of AMD)
-  all         the six of them
+  all         the six original benchmarks above
+  saturation  B3: find the smallest thread and workgroup counts reaching the threshold
+  idle        B4: pointer-chase latency distribution
+  loaded      B5: loaded latency (use --no-gpu for a CPU-only control)
+  sharing     B6: CPU and GPU demand matrix
+  power       B7: compute alone and together
 
 Options
   --out DIR     where to write the results (default: results/<machine>)
@@ -38,6 +45,26 @@ Options
   --no-gpu      CPU only
   --drift S     settle: seconds of full load, 0 for none (default: 30)
   --latency     caches: measure the latency everywhere, also where the sizes are declared
+  --placement P CPU placement e.g. P:4:apart (bandwidth and new commands)
+  --pair-all    bandwidth: pair each CPU placement with the GPU
+  --rounds N    repetitions for bandwidth and new commands
+  --seconds S   measurement duration per cell
+  --warm-up S   warm-up duration
+  --seed N      order randomization for the new commands
+  --threshold X saturation: fraction of peak (default 0.95)
+  --probe SIDE  idle/loaded: cpu (default) or gpu
+  --probe-cpu N Linux CPU index for the latency probe
+  --window N    probe window in KiB (default 65536)
+  --chains N    independent CPU probe chains (1, 2, 4 or 8)
+  --stride N    CPU probe stride in 64-byte lines (default random)
+  --cpu-mib N   total CPU workload buffer in MiB
+  --gpu-mib N   GPU buffer per dispatch in MiB
+  --groups N    GPU workgroups for loaded, sharing and power
+  --small-pages request ordinary pages for the CPU probe
+  --cpu-op OP   load: read, write, copy, read2_write, read_write2, write_nt or copy_nt
+  --gpu-op OP   load: same operations except write_nt and copy_nt
+  --steps N     intervals excluding zero (loaded 12, sharing 5)
+  --burst S     group intermediate demand into bursts every S seconds
   --quick       shorter and less precise, to see that everything works
 )";
 
@@ -45,9 +72,14 @@ struct Options
 {
     std::string command, out, gpu;
     Gpu_api api = Gpu_api::VULKAN;
-    bool use_gpu = true, quick = false, latency = false;
+    bool explicit_api = false, use_gpu = true, quick = false, latency = false;
     double drift = 30.;
-    bool drift_given = false;
+    bool drift_given = false, pair_all = false, placement_given = false;
+    bool rounds_given = false, seconds_given = false, warm_given = false;
+    Experiment_options experiment;
+    Gpu_options gpu_options;
+    bool gpu_bytes_given = false;
+    double threshold = 0.95;
 };
 
 Options
@@ -64,12 +96,103 @@ parse(const int argc, char** const argv)
             if (i + 1 >= argc) throw std::invalid_argument(name + " needs a value");
             return argv[++i];
         };
-        if (name == "--out")
+        auto number = [&](double maximum, bool integer = false, bool zero = false)
+        {
+            const auto v = value();
+            size_t used = 0;
+            const double n = std::stod(v, &used);
+            if (used != v.size() || !std::isfinite(n) || n < 0 || (!zero && n == 0) || n > maximum ||
+                (integer && std::floor(n) != n))
+                throw std::invalid_argument("invalid value for " + name);
+            return n;
+        };
+        auto& e = o.experiment;
+        if (name == "--placement")
+        {
+            e.placement = value();
+            o.placement_given = true;
+        }
+        else if (name == "--pair-all")
+            o.pair_all = true;
+        else if (name == "--steps")
+            e.steps = (size_t)number(1000, true);
+        else if (name == "--rounds")
+        {
+            e.rounds = (size_t)number(10000, true);
+            o.rounds_given = true;
+        }
+        else if (name == "--seconds")
+        {
+            e.seconds = number(3600);
+            o.seconds_given = true;
+        }
+        else if (name == "--warm-up")
+        {
+            e.warm_up = number(3600, false, true);
+            o.warm_given = true;
+        }
+        else if (name == "--burst")
+            e.burst_seconds = number(3600);
+        else if (name == "--seed")
+            e.seed = (unsigned)number(UINT32_MAX, true, true);
+        else if (name == "--threshold")
+            o.threshold = number(1);
+        else if (name == "--window")
+            e.window = (size_t)number(1u << 22, true) * 1024;
+        else if (name == "--probe-cpu")
+            e.probe_cpu = (int)number(100000, true, true);
+        else if (name == "--chains")
+            e.chains = (size_t)number(8, true);
+        else if (name == "--stride")
+            e.stride = (size_t)number(UINT32_MAX, true);
+        else if (name == "--cpu-mib")
+            e.cpu_bytes = (size_t)number(1u << 20, true) << 20;
+        else if (name == "--groups")
+            o.gpu_options.groups = (unsigned)number(65535, true);
+        else if (name == "--gpu-mib")
+        {
+            o.gpu_options.bytes = (size_t)number(4095, true) << 20;
+            o.gpu_bytes_given = true;
+        }
+        else if (name == "--small-pages")
+            e.huge_pages = false;
+        else if (name == "--probe")
+        {
+            const auto side = value();
+            if (side != "cpu" && side != "gpu") throw std::invalid_argument("expected cpu or gpu");
+            e.probe = side == "cpu" ? Probe::CPU : Probe::GPU;
+        }
+        else if (name == "--cpu-op" || name == "--gpu-op")
+        {
+            const auto op = value();
+            bool found = false;
+            if (name == "--cpu-op")
+            {
+                for (auto candidate : Saturation_options{}.cpu_ops)
+                    if (op == to_string(candidate))
+                    {
+                        e.cpu_op = candidate;
+                        found = true;
+                    }
+            }
+            else
+            {
+                for (auto candidate : Saturation_options{}.gpu_ops)
+                    if (op == to_string(candidate))
+                    {
+                        e.gpu_op = candidate;
+                        found = true;
+                    }
+            }
+            if (!found) throw std::invalid_argument("unsupported operation for " + name);
+        }
+        else if (name == "--out")
             o.out = value();
         else if (name == "--gpu")
             o.gpu = value();
         else if (name == "--api")
         {
+            o.explicit_api = true;
             const std::string v = value();
             bool known = false;
             for (const Gpu_api a : { Gpu_api::VULKAN, Gpu_api::CUDA, Gpu_api::HIP, Gpu_api::SYCL })
@@ -104,6 +227,14 @@ parse(const int argc, char** const argv)
         else
             throw std::invalid_argument("unknown option " + name);
     }
+    if (o.explicit_api && !o.use_gpu) throw std::invalid_argument("cannot combine --api and --no-gpu");
+    if (o.quick)
+    {
+        if (!o.rounds_given) o.experiment.rounds = 1;
+        if (!o.seconds_given && o.command != "bandwidth" && o.command != "all") o.experiment.seconds = 0.06;
+        if (!o.warm_given && o.command != "bandwidth" && o.command != "all") o.experiment.warm_up = 0.05;
+        if (!o.experiment.steps) o.experiment.steps = 2;
+    }
     return o;
 }
 
@@ -113,7 +244,7 @@ choose(const std::vector<Gpu_info>& gpus, const Options& o)
     if (!o.use_gpu) return nullptr;
     for (const auto& g : gpus)
         if (o.gpu.empty() ? g.integrated : g.render_node == o.gpu) return &g;
-    if (o.api != Gpu_api::VULKAN) // asked for: without a GPU, there is nothing to do
+    if (o.api != Gpu_api::VULKAN || o.explicit_api) // asked for: without a GPU, there is nothing to do
     {
         if (o.gpu.empty() && !gpus.empty()) return &gpus[0];
         const std::string problem = gpu_api_problem(o.api);
@@ -148,7 +279,19 @@ struct Session
     Options options;
     Topology topology = Topology::detect();
     Machine machine = Machine::detect(topology);
-    std::vector<Gpu_info> gpus = options.use_gpu ? list_gpus(options.api) : std::vector<Gpu_info>{};
+    std::string diagnostic;
+    std::vector<Gpu_info> discover()
+    {
+        auto devices = list_gpus(options.api, diagnostic);
+        if (!diagnostic.empty())
+        {
+            if (options.explicit_api || !options.gpu.empty()) throw std::runtime_error(diagnostic);
+            std::cerr << diagnostic << "\n";
+        }
+        if (devices.empty() && options.explicit_api) throw std::runtime_error("no GPU for the requested API");
+        return devices;
+    }
+    std::vector<Gpu_info> gpus = options.use_gpu ? discover() : std::vector<Gpu_info>{};
     const Gpu_info* chosen = choose(gpus, options);
     std::unique_ptr<Gpu> gpu;
     std::string dir = !options.out.empty() ? options.out
@@ -169,6 +312,8 @@ struct Session
         {
             all.emplace_back("gpu", chosen->name);
             all.emplace_back("gpu_render_node", chosen->render_node); // the APIs do not give the same name to a GPU
+            all.emplace_back("gpu_pci", chosen->pci);
+            all.emplace_back("gpu_driver", chosen->driver);
             all.emplace_back("gpu_api", to_string(chosen->api));
         }
         return all;
@@ -335,25 +480,47 @@ struct Session
         }
         std::printf("\n\nA load compared with itself (should contain 0)\n");
         for (const auto& x : s.same)
-            std::printf("  %-17s %+.2f%%, 95%% interval %+.2f%% to %+.2f%%\n", x.load.c_str(),
-                        100. * x.difference.relative, 100. * x.difference.low, 100. * x.difference.high);
+            std::printf("  %-17s %+.2f%%, 95%% interval %+.2f%% to %+.2f%%\n",
+                        x.load.c_str(),
+                        100. * x.difference.relative,
+                        100. * x.difference.low,
+                        100. * x.difference.high);
         if (s.drift.empty()) return;
-        std::printf("\nCPU and GPU copy together, GB/s\n  %6s %8s %8s %9s %9s %8s  %s\n", "second", "CPU", "GPU",
-                    "CPU MHz", "GPU MHz", "watts", "GPU throttling");
+        std::printf("\nCPU and GPU copy together, GB/s\n  %6s %8s %8s %9s %9s %8s  %s\n",
+                    "second",
+                    "CPU",
+                    "GPU",
+                    "CPU MHz",
+                    "GPU MHz",
+                    "watts",
+                    "GPU throttling");
         for (size_t i = 0; i < s.drift.size(); i += i + 1 < 5 ? 1 : 5)
         {
             const auto& d = s.drift[i];
-            std::printf("  %6.0f %8.1f %8s %9s %9s %8s  %s\n", d.time, d.cpu_bytes_per_second * 1e-9,
-                        text(d.gpu_bytes_per_second, 1, 1e-9).c_str(), text(d.cpu_mhz, 0).c_str(),
-                        text(d.gpu_mhz, 0).c_str(), text(d.package_watts, 1).c_str(), d.throttling.c_str());
+            std::printf("  %6.0f %8.1f %8s %9s %9s %8s  %s\n",
+                        d.time,
+                        d.cpu_bytes_per_second * 1e-9,
+                        text(d.gpu_bytes_per_second, 1, 1e-9).c_str(),
+                        text(d.cpu_mhz, 0).c_str(),
+                        text(d.gpu_mhz, 0).c_str(),
+                        text(d.package_watts, 1).c_str(),
+                        d.throttling.c_str());
         }
     }
 
     void bandwidth()
     {
         Bandwidth_options o;
-        if (options.quick) o.rounds = 1;
-        const Settings before = conditions();
+        o.pair_all = options.pair_all;
+        if (options.placement_given) o.placements = { options.experiment.placement };
+        o.rounds = options.experiment.rounds;
+        o.seconds = options.experiment.seconds;
+        o.warm_up = options.experiment.warm_up;
+        auto before = conditions();
+        before.emplace_back("seconds", std::to_string(o.seconds));
+        before.emplace_back("rounds", std::to_string(o.rounds));
+        before.emplace_back("warm_up_s", std::to_string(o.warm_up));
+        before.emplace_back("pair_all", o.pair_all ? "yes" : "no");
         const Bandwidth b = measure_bandwidth(topology, open_gpu(), o, progress);
         b.save(dir);
         save_settings(dir, "bandwidth_settings", before);
@@ -365,15 +532,132 @@ struct Session
             std::printf("  %-10s %-6s %7.1f\n", x.device.c_str(), x.op.c_str(), x.bytes_per_second * 1e-9);
         }
         if (b.together.empty()) return;
-        std::printf("\n  together, and the change from alone\n  %-16s %-16s %8s\n", b.together[0].device.c_str(), "gpu",
-                    "sum");
-        for (const auto& x : b.together)
+        std::printf("\n  together, and the change from alone\n");
+        std::string previous;
+        for (size_t i = 0; i < b.together.size(); ++i)
         {
+            const auto& x = b.together[i];
+            if (previous != x.device)
+            {
+                std::printf("  %-16s %-16s %8s\n", x.device.c_str(), "gpu", "combined");
+                previous = x.device;
+            }
+            std::vector<double> combined;
+            for (const auto& r : b.rounds)
+                combined.push_back(r.together[i].cpu_bytes_per_second + r.together[i].gpu_bytes_per_second);
             const double cpu = x.cpu_bytes_per_second, gpu_rate = x.gpu_bytes_per_second;
-            std::printf("  %-5s %4.1f %+4.0f%%  %-5s %4.1f %+4.0f%% %8.1f\n", x.cpu_op.c_str(), cpu * 1e-9,
-                        100. * (cpu / alone[{ x.device, x.cpu_op }] - 1.), x.gpu_op.c_str(), gpu_rate * 1e-9,
-                        100. * (gpu_rate / alone[{ "gpu", x.gpu_op }] - 1.), (cpu + gpu_rate) * 1e-9);
+            std::printf("  %-5s %4.1f %+4.0f%%  %-5s %4.1f %+4.0f%% %8.1f\n",
+                        x.cpu_op.c_str(),
+                        cpu * 1e-9,
+                        100. * (cpu / alone[{ x.device, x.cpu_op }] - 1.),
+                        x.gpu_op.c_str(),
+                        gpu_rate * 1e-9,
+                        100. * (gpu_rate / alone[{ "gpu", x.gpu_op }] - 1.),
+                        median(combined) * 1e-9);
         }
+    }
+
+    void experiment()
+    {
+        const auto& command = options.command;
+        const auto& e = options.experiment;
+        const auto stamp = std::chrono::system_clock::now().time_since_epoch();
+        const auto parent = dir + "/" + command + "-" +
+                            std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(stamp).count());
+        if (!std::filesystem::create_directory(parent)) throw std::runtime_error("experiment directory already exists");
+        dir = parent;
+        auto metadata = conditions();
+        metadata.insert(metadata.end(),
+                        { { "format", "1" },
+                          { "command", command },
+                          { "placement", e.placement },
+                          { "warm_up_s", std::to_string(e.warm_up) },
+                          { "seconds", std::to_string(e.seconds) },
+                          { "seed", std::to_string(e.seed) },
+                          { "rounds", std::to_string(e.rounds) },
+                          { "quick", options.quick ? "yes" : "no" } });
+        if (command == "saturation")
+        {
+            Saturation_options o;
+            o.seconds = e.seconds;
+            o.warm_up = e.warm_up;
+            o.rounds = e.rounds;
+            o.seed = e.seed;
+            o.threshold = options.threshold;
+            o.bytes = e.cpu_bytes;
+            o.gpu = options.gpu_options;
+            if (!options.placement_given)
+                for (auto& [key, v] : metadata)
+                    if (key == "placement") v = "each core type, then all";
+            if (options.placement_given) o.placements = { e.placement };
+            if (options.quick)
+            {
+                o.cpu_ops = { Cpu_op::READ, Cpu_op::COPY };
+                o.gpu_ops = { Gpu_op::READ, Gpu_op::COPY };
+                o.groups = { 1, 64, 1024 };
+            }
+            const auto result = measure_saturation(topology, chosen, o, progress);
+            result.save(dir);
+            metadata.emplace_back("threshold", std::to_string(o.threshold));
+            for (const auto& p : result.peaks)
+                std::printf("%s %s %.2f GB/s at %zu workers, threshold at %zu\n",
+                            p.device.c_str(),
+                            p.op.c_str(),
+                            p.peak * 1e-9,
+                            p.best,
+                            p.enough);
+        }
+        else
+        {
+            const auto kind = command == "idle"      ? Experiment_kind::IDLE
+                              : command == "loaded"  ? Experiment_kind::LOADED
+                              : command == "sharing" ? Experiment_kind::SHARING
+                                                     : Experiment_kind::POWER;
+            if (command == "loaded" && !chosen && options.use_gpu)
+                throw std::invalid_argument("loaded needs a GPU or --no-gpu for the CPU control");
+            const bool needs_gpu = !(command == "idle" && e.probe == Probe::CPU);
+            if (chosen && needs_gpu)
+            {
+                Gpu_options go = options.gpu_options;
+                if (!options.gpu_bytes_given && (command == "loaded" || command == "sharing"))
+                    go.bytes = e.probe == Probe::GPU && command == "loaded"
+                                 ? std::max<size_t>(16u << 20, (e.window + 16383) / 16384 * 4096)
+                                 : 16u << 20;
+                gpu = std::make_unique<Gpu>(*chosen, go);
+                metadata.emplace_back("gpu_groups", std::to_string(gpu->groups()));
+                metadata.emplace_back("gpu_memory", gpu->memory_type().name());
+            }
+            const auto result = measure_experiment(kind, topology, gpu.get(), e, progress);
+            result.save(dir);
+            metadata.insert(metadata.end(),
+                            { { "cpu_op", command == "power" ? "compute" : to_string(e.cpu_op) },
+                              { "gpu_op", command == "power" ? "compute" : to_string(e.gpu_op) },
+                              { "probe", e.probe == Probe::CPU ? "cpu" : "gpu" },
+                              { "probe_cpu", std::to_string(result.probe_cpu) },
+                              { "chains", std::to_string(e.chains) },
+                              { "stride_lines", std::to_string(e.stride) },
+                              { "probe_window", std::to_string(e.window) },
+                              { "batch_reads", "1024" },
+                              { "request_huge_pages", e.huge_pages ? "yes" : "no" },
+                              { "cpu_ids", join(result.cpus) },
+                              { "cpu_bytes", std::to_string(result.cpu_bytes) },
+                              { "gpu_bytes", std::to_string(result.gpu_bytes) },
+                              { "cpu_peak", std::to_string(result.cpu_peak) },
+                              { "gpu_peak", std::to_string(result.gpu_peak) },
+                              { "burst_seconds", std::to_string(e.burst_seconds) },
+                              { "steps",
+                                std::to_string(e.steps               ? e.steps
+                                               : command == "loaded" ? 12
+                                                                     : 5) } });
+            if (result.probe_huge_bytes)
+                metadata.emplace_back("probe_huge_bytes", std::to_string(*result.probe_huge_bytes));
+            const auto valid =
+              std::count_if(result.rows.begin(), result.rows.end(), [](const auto& r) { return r.trial.valid(); });
+            std::cout << valid << " of " << result.rows.size() << " trials cover the measurement interval\n";
+        }
+        if (const auto b = measure_background())
+            metadata.emplace_back("background_after_bytes_per_s", std::to_string(b->median));
+        save_settings(dir, "settings", metadata);
     }
 
     void caches()
@@ -491,11 +775,14 @@ main(int argc, char** argv)
         }
         const Options o = parse(argc, argv);
         const bool all = o.command == "all";
-        if (!all && o.command != "inventory" && o.command != "counters" && o.command != "settle" &&
+        const bool experiment = o.command == "saturation" || o.command == "loaded" || o.command == "idle" ||
+                                o.command == "sharing" || o.command == "power";
+        if (!all && !experiment && o.command != "inventory" && o.command != "counters" && o.command != "settle" &&
             o.command != "bandwidth" && o.command != "caches" && o.command != "memory")
             throw std::invalid_argument("unknown command " + o.command);
         Session s(o);
         if (o.use_gpu && !s.chosen) std::cerr << "no integrated GPU found: CPU only\n";
+        if (experiment) s.experiment();
         if (all || o.command == "inventory") s.inventory();
         if (all && !Counters().has_dram())
             std::printf("\nB1 skipped: this machine has no DRAM counter to check\n");

@@ -222,7 +222,8 @@ class Sycl_device final : public Gpu_device
                                      {
                                          const kernels::Thread t{ (uint32_t)i.get_group(0), (uint32_t)i.get_group_range(0),
                                                                   (uint32_t)i.get_local_id(0) };
-                                         if constexpr (K == Gpu_kernel::READ || K == Gpu_kernel::WRITE || K == Gpu_kernel::COPY)
+                                         if constexpr (K == Gpu_kernel::READ || K == Gpu_kernel::WRITE || K == Gpu_kernel::COPY ||
+                                                       K == Gpu_kernel::READ2_WRITE || K == Gpu_kernel::READ_WRITE2)
                                              kernels::load<K>((Vec4*)memory, a, t);
                                          else if constexpr (K == Gpu_kernel::COMPUTE)
                                              kernels::compute((Vec4*)memory, a, t);
@@ -243,6 +244,7 @@ class Sycl_device final : public Gpu_device
     static constexpr Launch launches[gpu_kernel_count] = {
         &Sycl_device::launch<Gpu_kernel::READ>,         &Sycl_device::launch<Gpu_kernel::WRITE>,
         &Sycl_device::launch<Gpu_kernel::COPY>,         &Sycl_device::launch<Gpu_kernel::COMPUTE>,
+        &Sycl_device::launch<Gpu_kernel::READ2_WRITE>,  &Sycl_device::launch<Gpu_kernel::READ_WRITE2>,
         &Sycl_device::launch<Gpu_kernel::WINDOW_READ>,  &Sycl_device::launch<Gpu_kernel::WINDOW_WRITE>,
         &Sycl_device::launch<Gpu_kernel::CHASE>,        &Sycl_device::launch<Gpu_kernel::MESSAGE_VOLATILE>,
         &Sycl_device::launch<Gpu_kernel::MESSAGE_ATOMIC>, &Sycl_device::launch<Gpu_kernel::MESSAGE_NON_TEMPORAL>

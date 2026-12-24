@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -12,6 +13,7 @@
 
 #include "chain.hpp"
 #include "clock.hpp"
+#include "pacing.hpp"
 #include "gpu_common.hpp"
 #include "gpu_device.hpp"
 #include "uma_bench/results.hpp"
@@ -83,6 +85,8 @@ load(const Gpu_api api)
 const Loaded&
 loaded(const Gpu_api api)
 {
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
     static std::map<Gpu_api, Loaded> all;
     const auto known = all.find(api);
     return known != all.end() ? known->second : all.emplace(api, load(api)).first->second;
@@ -125,9 +129,26 @@ gpu_api_problem(const Gpu_api api)
 std::vector<Gpu_info>
 list_gpus(const Gpu_api api)
 {
-    const Gpu_module* const module = loaded(api).module;
-    if (!module) return {};
-    std::vector<Gpu_info> v = module->list();
+    std::string ignored;
+    return list_gpus(api, ignored);
+}
+
+std::vector<Gpu_info>
+list_gpus(const Gpu_api api, std::string& diagnostic)
+{
+    const auto& backend = loaded(api);
+    diagnostic = backend.problem;
+    if (!backend.module) return {};
+    std::vector<Gpu_info> v;
+    try
+    {
+        v = backend.module->list();
+    }
+    catch (const std::runtime_error& error)
+    {
+        diagnostic = error.what();
+        return {};
+    }
     for (auto& g : v)
     {
         g.api = api;
@@ -227,12 +248,15 @@ struct Gpu::Impl
         return median(times);
     }
 
-    Run execute(const Gpu_op op, const size_t passes, const double seconds)
+    Run execute(const Gpu_op op, const size_t passes, const double seconds, Load_rate rate = {})
     {
         if (chain && !reads) // the other kernels need their data back
         {
             chain = 0;
+            const auto saved = window;
+            window = 0; // restore the entire buffer, even if a cache window was requested after the chase
             execute(Gpu_op::WRITE, device->parts, 0.);
+            window = saved;
         }
         Gpu_device& d = *device;
         const bool small = in_window(op);
@@ -245,19 +269,32 @@ struct Gpu::Impl
                      { (uint32_t)((small ? window : d.bytes) / vec4_size), reads ? reads : small ? steps : iterations,
                        (uint32_t)(s % d.parts * (d.bytes / vec4_size)) },
                      reads ? 1 : d.groups);
+        const bool mixed = op == Gpu_op::READ2_WRITE || op == Gpu_op::READ_WRITE2;
+        const double touched = small ? (double)d.groups * group_size * steps * vec4_size
+                               : mixed ? (double)(d.bytes / 48 * 48) : (double)d.bytes;
         std::vector<Pass> done;
+        double lower = 0., upper = INFINITY;
+        double submissions[in_flight] = {};
         const auto collect = [&](const size_t slot)
         {
             if (!d.finish(slot))
                 throw std::runtime_error(std::string("the GPU kernel '") + gpu_op_name(op) + "' is still running after 20 s");
+            const double finished = now_s();
             done.push_back(d.times(slot, done.empty()));
+            // The start of each launch falls between its submission and the host observing its completion.
+            const auto& p = done.back();
+            lower = std::max(lower, submissions[slot] - p.start);
+            upper = std::min(upper, finished - p.start - p.seconds);
         };
         const double begin = now_s();
         size_t submitted = 0;
-        while (passes ? submitted < passes : now_s() < begin + seconds)
+        while (passes ? submitted < passes : (!submitted || now_s() < begin + seconds))
         {
+            if (submitted && rate.bytes_per_second &&
+                pace(begin, seconds, rate, submitted * touched) >= begin + seconds) break;
             const size_t slot = submitted % in_flight;
             if (submitted >= in_flight) collect(slot);
+            submissions[slot] = now_s();
             d.submit(slot);
             submitted++;
         }
@@ -265,8 +302,10 @@ struct Gpu::Impl
             collect(done.size() % in_flight);
 
         Run r;
+        r.host_start = (lower + upper) / 2.;
+        r.uncertainty = upper >= lower ? (upper - lower) / 2. : INFINITY;
         r.seconds = done.back().start + done.back().seconds;
-        const double touched = small ? (double)d.groups * group_size * steps * vec4_size : (double)d.bytes;
+        if (rate.bytes_per_second) r.seconds = std::max(r.seconds, seconds);
         if (op != Gpu_op::COMPUTE) r.bytes = touched * (double)done.size();
         r.passes.push_back(std::move(done));
         return r;
@@ -312,8 +351,14 @@ Gpu::run(const Gpu_op op, const size_t passes)
 Run
 Gpu::run_for(const Gpu_op op, const double seconds)
 {
-    if (!(seconds > 0.)) throw std::invalid_argument("Gpu::run_for: the duration must be positive");
-    return impl->execute(op, 0, seconds);
+    return run_for(op, seconds, {});
+}
+
+Run
+Gpu::run_for(Gpu_op op, double seconds, Load_rate rate)
+{
+    check_rate(seconds, rate, op == Gpu_op::COMPUTE);
+    return impl->execute(op, 0, seconds, rate);
 }
 
 void
@@ -350,6 +395,7 @@ Gpu::latency(const size_t window)
         const std::vector<uint32_t> next = random_cycle(links);
         const auto fill = [&](void* const memory)
         {
+            ((uint32_t*)memory)[1] = 0; // the chase resumes here on each launch
             for (size_t i = 0; i < links; i++)
                 ((uint32_t*)memory)[i * words] = (uint32_t)(next[i] * words);
         };
@@ -364,20 +410,23 @@ Gpu::latency(const size_t window)
             return {};
         impl->chain = links * link_size;
     }
-    // Two passes, the first one only fills the caches. The small caches may be emptied between them: enough turns for that
-    // not to count. At most half a million reads, a fraction of a second: a driver stops a kernel that seems stuck.
-    impl->reads = (uint32_t)std::clamp<size_t>(16 * links, 1u << 14, 1u << 19);
+    // Warm up for at least one full traversal. Bound each dispatch to avoid driver timeouts.
+    const Chase_plan plan(links);
+    impl->reads = plan.reads;
     Run r;
     try
     {
-        r = impl->execute(Gpu_op::COMPUTE, 2, 0.);
+        r = impl->execute(Gpu_op::COMPUTE, 2 * plan.launches, 0.);
     }
     catch (...)
     {
         impl->reads = 0;
         throw;
     }
-    const double seconds = r.passes[0][1].seconds / impl->reads;
+    double elapsed = 0.;
+    for (size_t i = plan.launches; i < r.passes[0].size(); ++i)
+        elapsed += r.passes[0][i].seconds;
+    const double seconds = elapsed / (plan.launches * (double)impl->reads);
     impl->reads = 0;
     return seconds;
 }
@@ -433,14 +482,16 @@ Gpu::verify()
     // the same formula as in the kernels; a prime step visits every group and every thread of a group
     const auto expected = [](const size_t i) { return (float)i * 1.0001f + 1.f; };
     std::string wrong;
-    const auto compare = [&](const char* const op, const size_t to, const size_t from, const size_t count)
+    const auto compare = [&](const char* const op, const size_t to, const size_t from, const size_t count,
+                             float scale = 1.f, size_t second = 0)
     {
         d.invalidate();
         for (size_t k = 0; k <= count && wrong.empty(); k += 997)
         {
             const size_t i = std::min(k, count - 1);
-            const float got = data[4 * (to + i)], want = expected(from + i);
-            if (std::fabs(got - want) > 1e-5f * want)
+            const float got = data[4 * (to + i)];
+            const float want = scale * (expected(from + i) + (second ? expected(from + i + second) : 0.f));
+            if (!std::isfinite(got) || std::fabs(got - want) > 1e-5f * want)
                 wrong = std::string("the GPU kernel '") + op + "' wrote " + std::to_string(got) + " instead of " +
                         std::to_string(want) + " at index " + std::to_string(to + i);
         }
@@ -452,6 +503,17 @@ Gpu::verify()
     compare("write", 0, 0, n * parts);
     impl->execute(Gpu_op::READ, parts, 0.);
     compare("read", 0, 0, n * parts); // must leave the memory as it was
+    const size_t third = n / 3;
+    impl->execute(Gpu_op::READ2_WRITE, parts, 0.);
+    for (size_t p = 0; p < parts; p++)
+        compare("read2_write", p * n + 2 * third, p * n, third, .5f, third);
+    impl->execute(Gpu_op::READ_WRITE2, parts, 0.);
+    for (size_t p = 0; p < parts; p++)
+    {
+        compare("read_write2", p * n + third, p * n, third);
+        compare("read_write2", p * n + 2 * third, p * n, third, .5f);
+    }
+    impl->execute(Gpu_op::WRITE, parts, 0.);
     impl->execute(Gpu_op::COPY, parts, 0.);
     for (size_t p = 0; p < parts; p++)
         compare("copy", p * n + half, p * n, half);
@@ -476,6 +538,27 @@ const Gpu_info&
 Gpu::info() const
 {
     return impl->device->info;
+}
+
+unsigned
+Gpu::groups() const
+{
+    return impl->device->groups;
+}
+
+Run
+Gpu::chase_for(double seconds, uint32_t reads)
+{
+    check_rate(seconds, {}, false);
+    if (impl->chain < 2 * link_size || !reads || reads > Chase_plan::limit)
+        throw std::invalid_argument("chase_for: initialize the chain and choose 1 to 524288 reads");
+    impl->reads = reads;
+    struct Reset
+    {
+        uint32_t& reads;
+        ~Reset() { reads = 0; }
+    } reset{impl->reads};
+    return impl->execute(Gpu_op::COMPUTE, 0, seconds);
 }
 
 size_t

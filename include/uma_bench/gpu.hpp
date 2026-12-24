@@ -83,6 +83,10 @@ struct Gpu_info
 UMA_BENCH_EXPORT std::vector<Gpu_info>
 list_gpus(Gpu_api api = Gpu_api::VULKAN);
 
+// Also return the driver or module diagnostic if enumeration failed.
+UMA_BENCH_EXPORT std::vector<Gpu_info>
+list_gpus(Gpu_api api, std::string& diagnostic);
+
 // Why nothing can be done with this API: it was not built, or a library of the vendor is missing. Empty if it is there.
 UMA_BENCH_EXPORT std::string
 gpu_api_problem(Gpu_api api);
@@ -92,7 +96,9 @@ enum class Gpu_op
     READ,
     WRITE,
     COPY,   // from the first half of the memory to the second half
-    COMPUTE // arithmetic, no memory
+    COMPUTE, // arithmetic, no memory
+    READ2_WRITE,
+    READ_WRITE2
 };
 
 UMA_BENCH_EXPORT const char*
@@ -111,6 +117,7 @@ struct Gpu_options
                                // the CPU if possible
 };
 
+// Discovery is thread safe. Serialize operations on the same Gpu instance.
 class UMA_BENCH_EXPORT Gpu
 {
   public:
@@ -123,6 +130,7 @@ class UMA_BENCH_EXPORT Gpu
     // between two passes. The times come from the GPU's own clock.
     Run run(Gpu_op op, size_t passes);
     Run run_for(Gpu_op op, double seconds);
+    Run run_for(Gpu_op op, double seconds, Load_rate rate);
 
     // For the caches: from now on, every thread of a READ or WRITE pass goes around the first 'window' bytes of
     // all_bytes(), and all of them together touch about 'laps' times that size. A window that fits in a cache stays in
@@ -152,6 +160,9 @@ class UMA_BENCH_EXPORT Gpu
     bool verify();
 
     const Gpu_info& info() const;
+    unsigned groups() const;
+    // Time batches on the chain previously initialized by latency().
+    Run chase_for(double seconds, uint32_t reads_per_pass);
     size_t bytes() const;     // that a pass goes over
     size_t all_bytes() const; // with all the parts
     const Gpu_memory_type& memory_type() const;

@@ -20,14 +20,14 @@ class Buffer
     char* data = nullptr;
     size_t bytes = 0;
 
-    explicit Buffer(const size_t bytes)
+    explicit Buffer(const size_t bytes, bool huge_pages = true)
       : mapped((bytes + huge - 1) / huge * huge + huge)
       , bytes(bytes)
     {
         base = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (base == MAP_FAILED) throw std::bad_alloc();
         data = (char*)(((uintptr_t)base + huge - 1) / huge * huge);
-        madvise(data, mapped - huge, MADV_HUGEPAGE); // a refusal only means small pages
+        madvise(data, mapped - huge, huge_pages ? MADV_HUGEPAGE : MADV_NOHUGEPAGE); // a refusal only means small pages
     }
     ~Buffer() { munmap(base, mapped); }
     Buffer(const Buffer&) = delete;

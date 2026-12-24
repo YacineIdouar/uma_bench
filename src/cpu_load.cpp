@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include "clock.hpp"
 #include "cpu_kernels.hpp"
 #include "memory.hpp"
+#include "pacing.hpp"
 #include "perf_events.hpp"
 #include "uma_bench/affinity.hpp"
 
@@ -31,6 +33,10 @@ to_string(const Cpu_op op)
             return "copy";
         case Cpu_op::COPY_NT:
             return "copy_nt";
+        case Cpu_op::READ2_WRITE:
+            return "read2_write";
+        case Cpu_op::READ_WRITE2:
+            return "read_write2";
         case Cpu_op::COMPUTE:
             return "compute";
     }
@@ -52,6 +58,10 @@ expected_traffic(const Cpu_op op, const double bytes)
             return { bytes, bytes / 2 };
         case Cpu_op::COPY_NT:
             return { bytes / 2, bytes / 2 };
+        case Cpu_op::READ2_WRITE:
+            return { bytes, bytes / 3. };
+        case Cpu_op::READ_WRITE2:
+            return { bytes, 2. * bytes / 3. };
         case Cpu_op::COMPUTE:
             break;
     }
@@ -66,6 +76,7 @@ struct Cpu_load::Impl
         size_t passes = 0;   // 0: until 'seconds'
         double seconds = 0.;
         size_t bytes = 0; // of each thread that a pass goes over
+        Load_rate rate;
         size_t laps = 1;  // how many times
     };
     struct Worker
@@ -120,6 +131,14 @@ struct Cpu_load::Impl
                 return k.copy(p + half, p, half);
             case Cpu_op::COPY_NT:
                 return k.copy_nt(p + half, p, half);
+            case Cpu_op::READ2_WRITE:
+            case Cpu_op::READ_WRITE2:
+            {
+                const size_t third = bytes / 3;
+                k.copy(p + third, p, third);
+                if (op == Cpu_op::READ2_WRITE) return k.read(p + 2 * third, third);
+                return k.write(p + 2 * third, third);
+            }
             case Cpu_op::COMPUTE:
                 return k.compute(iterations);
         }
@@ -163,23 +182,34 @@ struct Cpu_load::Impl
             const auto cycles_before = cycles->now();
             const double begin = now_s();
             double t = begin;
-            while (j.passes ? w.passes.size() < j.passes : t < begin + j.seconds)
+            size_t offset = 0;
+            while (j.passes ? w.passes.size() < j.passes : (w.passes.empty() || t < begin + j.seconds))
             {
                 for (size_t i = 0; i < j.laps; i++)
-                    lap(k, j.op, memory->data, j.bytes);
+                    lap(k, j.op, memory->data + offset, j.bytes);
                 const double end = now_s();
                 w.passes.push_back({ t, end - t });
                 t = end;
+                if (j.rate.bytes_per_second)
+                {
+                    offset += j.bytes;
+                    if (offset + j.bytes > bytes) offset = 0;
+                    t = pace(begin, j.seconds, j.rate, (double)w.passes.size() * j.bytes * workers.size());
+                }
             }
             const auto cycles_after = cycles->now();
             w.cycles = cycles_before && cycles_after ? (double)(*cycles_after - *cycles_before) : -1.;
         }
     }
 
-    Run execute(const Cpu_op op, const size_t passes_each, const double seconds)
+    Run execute(const Cpu_op op, const size_t passes_each, const double seconds, Load_rate rate = {})
     {
         const bool whole = !window || op == Cpu_op::COMPUTE;
-        const Job j{ op, passes_each, seconds, whole ? bytes : window, whole ? 1 : laps };
+        if (rate.bytes_per_second && window) throw std::invalid_argument("paced loads need a full buffer");
+        size_t chunk = whole ? bytes : window;
+        if (rate.bytes_per_second) chunk = std::min<size_t>(chunk, 64u << 10);
+        if (op == Cpu_op::READ2_WRITE || op == Cpu_op::READ_WRITE2) chunk -= chunk % (3 * 256);
+        const Job j{ op, passes_each, seconds, chunk, rate, whole ? 1 : laps };
         {
             std::unique_lock<std::mutex> lock(mutex);
             job = j;
@@ -206,9 +236,10 @@ struct Cpu_load::Impl
             for (auto& p : r.passes.back())
                 p.start -= begin;
         }
-        r.seconds = end - begin;
+        r.host_start = begin;
+        r.seconds = std::max(end - begin, seconds);
         if (op != Cpu_op::COMPUTE) r.bytes = (double)passes * (double)j.bytes * (double)j.laps;
-        if (mhz > 0.) r.mhz = mhz;
+        if (mhz > 0. && !rate.bytes_per_second) r.mhz = mhz;
         return r;
     }
 };
@@ -246,8 +277,14 @@ Cpu_load::run(const Cpu_op op, const size_t passes)
 Run
 Cpu_load::run_for(const Cpu_op op, const double seconds)
 {
-    if (!(seconds > 0.)) throw std::invalid_argument("Cpu_load::run_for: the duration must be positive");
-    return impl->execute(op, 0, seconds);
+    return run_for(op, seconds, {});
+}
+
+Run
+Cpu_load::run_for(Cpu_op op, double seconds, Load_rate rate)
+{
+    check_rate(seconds, rate, op == Cpu_op::COMPUTE);
+    return impl->execute(op, 0, seconds, rate);
 }
 
 void

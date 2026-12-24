@@ -22,14 +22,14 @@ CACHE, DRAM = 2**20, 2**27  # bytes: windows of the two latencies and of the rea
 
 
 def gpu_of(folder):
-    """What tells which GPU was measured: its render node, or its name if it has none. None: not known."""
+    """What tells which GPU was measured: its render node, or its PCI address. None: not known."""
     path = folder / "memory_settings.json"
     settings = json.loads(path.read_text()) if path.exists() else {}
     if "gpu" in settings:
-        return settings.get("gpu_render_node") or "integrated"
+        return settings.get("gpu_pci") or settings.get("gpu_render_node")
     path = folder / "machine.json"  # results of an older version, which always took the first integrated GPU
     gpus = json.loads(path.read_text())["gpus"] if path.exists() else []
-    return next((g["render_node"] or "integrated" for g in gpus if g["integrated"]), None)
+    return next((g.get("pci") or g["render_node"] for g in gpus if g["integrated"]), None)
 
 
 class Memory:
@@ -128,7 +128,9 @@ def main():
         sys.exit(f"{folder}/memory_types.csv is missing: run 'uma-bench memory' first")
     for api in list(NAMES)[1:]:
         found = load(api, folder / api)
-        if found and gpu_of(folder / api) != gpu_of(folder):
+        if found and (not gpu_of(folder / api) or not gpu_of(folder)):
+            print(f"{NAMES[api]} left out because the physical GPU identity is unknown")
+        elif found and gpu_of(folder / api) != gpu_of(folder):
             print(f"{NAMES[api]} left out: it measured another GPU ({gpu_of(folder / api)}) than Vulkan ({gpu_of(folder)})")
         else:
             memories += found

@@ -187,16 +187,8 @@ std::vector<Gpu_info>
 list()
 {
     std::vector<Gpu_info> v;
-    std::unique_ptr<Instance> instance;
-    try
-    {
-        instance.reset(new Instance);
-    }
-    catch (const std::runtime_error&) // no driver on this machine
-    {
-        return v;
-    }
-    for (const VkPhysicalDevice d : instance->devices())
+    Instance instance;
+    for (const VkPhysicalDevice d : instance.devices())
         if (is_usable(d)) v.push_back(describe(d, (int)v.size()));
     return v;
 }
@@ -492,6 +484,8 @@ class Vulkan_device final : public Gpu_device
             {
                 case Gpu_kernel::READ:
                 case Gpu_kernel::WRITE:
+                case Gpu_kernel::READ2_WRITE:
+                case Gpu_kernel::READ_WRITE2:
                 case Gpu_kernel::COPY:
                     return BUILD(load, (uint32_t)k - (uint32_t)Gpu_kernel::READ);
                 case Gpu_kernel::WINDOW_READ:

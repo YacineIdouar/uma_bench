@@ -27,24 +27,10 @@ std::vector<size_t>
 windows(const size_t last)
 {
     std::vector<size_t> v;
-    for (size_t w = smallest; w <= last; w *= 2)
+    for (size_t w = smallest; w && w <= last; w *= 2)
         for (const size_t x : { w, w + w / 2 })
             if (x <= last) v.push_back(x);
     return v;
-}
-
-// Follows the chain 'steps' times, a multiple of 16.
-char*
-follow(char* p, const size_t steps)
-{
-    for (size_t i = 0; i < steps; i += 16)
-    {
-#define STEP p = *(char**)p;
-        STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP
-#undef STEP
-    }
-    asm volatile("" : : "r"(p)); // the compiler has to keep the reads
-    return p;
 }
 
 // Nanoseconds per read in each window, the mean of the 'cpus', which all work at the same time on their own memory.
@@ -298,8 +284,14 @@ use_latency(Cache_bandwidth& result, const Cache_latency& latency, const Topolog
 Cache_latency
 measure_cache_latency(const Topology& topology, Gpu* const gpu, const Latency_options& o, const Progress& progress)
 {
-    if (!(o.seconds > 0.) || !o.rounds || o.largest < 4 * smallest)
+    if (!(o.seconds > 0.) || !std::isfinite(o.seconds) || !o.rounds || o.largest < 4 * smallest || o.largest / link_size > UINT32_MAX)
         throw std::invalid_argument("measure_cache_latency: nothing to measure");
+    for (const auto& kind : topology.kinds())
+    {
+        const auto cpus = topology.place(Placement::parse(kind.name + ":0"));
+        if ((o.everywhere || !all_declared(topology, cpus.front())) && o.largest / cpus.size() < smallest)
+            throw std::invalid_argument("measure_cache_latency: largest needs at least 2048 bytes per active core");
+    }
     std::vector<std::vector<Cache_latency::Point>> rounds(o.rounds);
     for (size_t r = 0; r < o.rounds; r++)
     {
@@ -329,12 +321,17 @@ measure_cache_latency(const Topology& topology, Gpu* const gpu, const Latency_op
         rounds[r].insert(rounds[r].end(), points.begin(), points.end());
     }
     Cache_latency result;
-    result.points = rounds[0];
-    for (size_t i = 0; i < result.points.size(); i++)
-    {
-        for (const auto& r : rounds) // the other programs only add time
-            result.points[i].ns = std::min(result.points[i].ns, r[i].ns);
-    }
+    // An upload may be unavailable in only some rounds. Preserve the order of the first observation per device.
+    for (const auto& round : rounds)
+        for (const auto& point : round)
+        {
+            auto pos = std::find_if(result.points.begin(), result.points.end(), [&](const auto& p)
+                                    { return p.device == point.device && p.window >= point.window; });
+            if (pos == result.points.end() || pos->window != point.window)
+                result.points.insert(pos, point);
+            else
+                pos->ns = std::min(pos->ns, point.ns);
+        }
     const auto of = [&](const std::string& device)
     {
         std::vector<Cache_latency::Point> v;

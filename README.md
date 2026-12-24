@@ -10,9 +10,14 @@ library, with a small command-line program on top. The reasons behind each bench
 | B0 | Inventory: cores and who is close to whom (hwloc), caches, GPUs, counters | done |
 | B1 | DRAM counters against loads whose traffic is known | done |
 | B2 | How long before the clocks are steady | done |
-| B3 | Read, write and copy bandwidth of the CPU and of the GPU, alone and together | done with all the cores; no search for the best number of threads |
+| B3 | Read, write and copy bandwidth of the CPU and of the GPU, alone and together | includes thread and GPU workgroup sweeps |
 | | Read and write bandwidth of each cache level, on the CPU and on the GPU | done |
-| B4–B8 | Latency, sharing, power, prediction | not started |
+| B4–B5 | Idle and loaded latency, including CPU-only controls | `idle` and `loaded` |
+| B6–B7 | Sharing matrix and compute-only power controls | `sharing` and `power` |
+| B8 | Transfer slowdown predictions to a held-out operation mix | `scripts/experiment.py --train` |
+
+See [the experiment guide](EXPERIMENTS.md) for examples, result formats, pacing limits, the C++ API and optional [Python bindings](EXPERIMENTS.md#python-bindings).
+Version 0.2 changes public result structures and the GPU module interface. Rebuild consumers and optional GPU modules together.
 
 ## Build and run
 
@@ -130,7 +135,7 @@ cmake --install build --prefix ~/.local      # or: cd build && cpack, for an arc
 ```
 
 ```cmake
-find_package(uma_bench 0.1 REQUIRED)         # or add_subdirectory(uma_bench)
+find_package(uma_bench 0.2 REQUIRED)         # or add_subdirectory(uma_bench)
 target_link_libraries(app PRIVATE uma_bench::uma_bench)
 ```
 
@@ -170,6 +175,6 @@ gives another folder.
   figures then show it as `SLC`: check it on the curve. See [FUNCTIONS.md](FUNCTIONS.md), §2.6.
 - **A normal CPU write** may or may not read the line first, depending on the core and on the load. Use the
   non-temporal kernels (`WRITE_NT`, `COPY_NT`) when the traffic must be known.
-- **Counters** exist for Intel laptop and desktop chips only for now. Elsewhere B1 is skipped; B0 and B2 run.
+- **Counters** are detected automatically on supported Intel systems. Other Linux PMUs can be configured explicitly. See [counter setup](EXPERIMENTS.md#timing-counters-and-output).
 - **Arm**: B0 and B2 have run on a Jetson AGX Orin, where the GPU kernels give the right results.
 - With several GPUs, Vulkan also wakes the discrete one. `VK_LOADER_DRIVERS_SELECT='*intel*'` avoids it.

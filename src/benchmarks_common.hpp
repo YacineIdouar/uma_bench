@@ -78,7 +78,7 @@ beyond_caches(const Topology& topology, const size_t times, const std::vector<in
 }
 
 // One round of a benchmark, for the one that compares the memories of the GPU: the same measures.
-Bandwidth
+Bandwidth::Round
 one_bandwidth_round(const Topology& topology, Gpu* gpu, const Bandwidth_options& o, const Progress& say);
 
 // 'fine': bytes from which the steps are finer. 'last': bytes of the largest window.

@@ -25,6 +25,8 @@ enum class Gpu_kernel // in shaders/ for Vulkan, in gpu_kernels.hpp for the othe
     WRITE,
     COPY,
     COMPUTE,
+    READ2_WRITE,
+    READ_WRITE2,
     WINDOW_READ,
     WINDOW_WRITE,
     CHASE,
@@ -32,7 +34,7 @@ enum class Gpu_kernel // in shaders/ for Vulkan, in gpu_kernels.hpp for the othe
     MESSAGE_ATOMIC,
     MESSAGE_NON_TEMPORAL
 };
-constexpr size_t gpu_kernel_count = 10;
+constexpr size_t gpu_kernel_count = 12;
 
 constexpr bool
 is_message(const Gpu_kernel k)
@@ -109,7 +111,7 @@ class Gpu_device
 // An API. The modules give theirs with uma_bench_gpu_module().
 struct Gpu_module
 {
-    static constexpr int current = 1; // to change with this file: a module built before must not be used
+    static constexpr int current = 2; // to change with this file: a module built before must not be used
     int version;
     std::vector<Gpu_info> (*list)();
     // Throws std::invalid_argument if the options cannot be satisfied.

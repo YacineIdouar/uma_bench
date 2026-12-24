@@ -2,6 +2,8 @@
 
 Reviewed on 24 December 2026 against commit `bda7d26` and the local working tree, including the in-progress GPU backend changes.
 
+This review describes the state before implementation. All five Vulkan shader sources are present on the feature branch. See the [experiment guide](EXPERIMENTS.md) for the new commands, APIs and measurement limits. Hardware validation of the GPU experiments remains open.
+
 ## Recommendation
 
 The most useful question for the next version is **how much GPU traffic a machine can sustain while keeping CPU latency within a chosen limit**. Answering it requires a reliable baseline, a way to control demand, and evidence that both devices were active throughout each measurement.

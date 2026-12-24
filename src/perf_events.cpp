@@ -70,7 +70,11 @@ Pmu_event::Pmu_event(const std::vector<std::string>& pmus, const std::string& ev
         const std::string dir = devices + pmu;
         const auto type = read_number(dir + "/type");
         const auto description = read_line(dir + "/events/" + event);
-        if (!type || !description) continue;
+        if (!type || !description)
+        {
+            status_ = "missing " + pmu + "/" + event;
+            break;
+        }
         perf_event_attr attr{};
         attr.type = (uint32_t)*type;
         uint64_t config = 0;
@@ -86,7 +90,7 @@ Pmu_event::Pmu_event(const std::vector<std::string>& pmus, const std::string& ev
         if (!known)
         {
             status_ = "unknown event description: " + *description;
-            continue;
+            break;
         }
         attr.config = config;
         const auto cpu = read_number(dir + "/cpumask"); // the CPU in charge of reading it
@@ -96,14 +100,16 @@ Pmu_event::Pmu_event(const std::vector<std::string>& pmus, const std::string& ev
             status_ = errno == EACCES || errno == EPERM
                         ? "not allowed: see /proc/sys/kernel/perf_event_paranoid"
                         : std::string("cannot be opened: ") + std::strerror(errno);
-            // a sum without one of its parts would be wrong
-            for (const int other : fds)
-                close(other);
-            fds.clear();
-            return;
+            break;
         }
         fds.push_back(fd);
-        if (const auto s = read_number(dir + "/events/" + event + ".scale")) scale = *s;
+        scales.push_back(read_number(dir + "/events/" + event + ".scale").value_or(1.));
+    }
+    // Never use a partial sum across controllers.
+    if (fds.size() != pmus.size())
+    {
+        for (const int fd : fds) close(fd);
+        fds.clear();
     }
     if (!fds.empty()) status_ = "ok";
 }
@@ -119,11 +125,11 @@ Pmu_event::read() const
 {
     if (fds.empty()) return std::nullopt;
     double sum = 0.;
-    for (const int fd : fds)
+    for (size_t i = 0; i < fds.size(); i++)
     {
         uint64_t v = 0;
-        if (::read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) return std::nullopt;
-        sum += (double)v * scale;
+        if (::read(fds[i], &v, sizeof(v)) != (ssize_t)sizeof(v)) return std::nullopt;
+        sum += (double)v * scales[i];
     }
     return sum;
 }

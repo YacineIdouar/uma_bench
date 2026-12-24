@@ -11,6 +11,7 @@
 
 #include "uma_bench/cpu_load.hpp"
 #include "uma_bench/export.hpp"
+#include "uma_bench/experiment.hpp"
 #include "uma_bench/gpu.hpp"
 #include "uma_bench/results.hpp"
 #include "uma_bench/topology.hpp"
@@ -208,11 +209,13 @@ measure_settling(const Topology& topology, Gpu* gpu, const Settle_options& optio
 struct Bandwidth_options
 {
     // The CPU threads, see Placement; empty: all the cores of each type, one type at a time, then all the cores of the
-    // machine. Only the last one also runs together with the GPU.
+    // machine. By default only the last one also runs together with the GPU.
     std::vector<std::string> placements;
     double seconds = 0.5; // of each measure, after 0.3 s of warm-up
     size_t rounds = 3;    // all the measures, this many times; the median is kept, so that a burst of another program
                           // does not count
+    bool pair_all = false; // measure simultaneous loads on every placement
+    double warm_up = 0.3;
 };
 
 struct Bandwidth // in bytes that the program reads and writes, per second. The DRAM may move more.
@@ -229,10 +232,17 @@ struct Bandwidth // in bytes that the program reads and writes, per second. The 
         std::string cpu_op, gpu_op;
         double cpu_bytes_per_second = 0., gpu_bytes_per_second = 0.;
     };
+    struct Round
+    {
+        std::vector<Alone> alone;
+        std::vector<Together> together;
+        std::vector<Trial> timing;
+    };
     std::vector<Alone> alone;
     std::vector<Together> together; // both read, both write, one reads and the other writes, both copy
 
-    UMA_BENCH_EXPORT void save(const std::string& dir) const; // bandwidth_alone.csv, bandwidth_together.csv
+    std::vector<Round> rounds;
+    UMA_BENCH_EXPORT void save(const std::string& dir) const; // bandwidth_alone.csv, bandwidth_together.csv, bandwidth_rounds.csv
 };
 
 // 'gpu' may be null: then nothing is measured together.

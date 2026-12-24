@@ -1,5 +1,6 @@
 // The GPU kernels write what they should, and their times make sense, with the API of the first argument (default: vulkan).
 // Skipped without a GPU for it. With Vulkan, only an integrated one will do; the others also take a graphics card.
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -144,11 +145,12 @@ main(const int argc, char** const argv)
     step("loads on the default memory");
     Gpu gpu(*chosen);
     CHECK(gpu.memory_type().ordinary);
-    for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY })
+    for (const Gpu_op op : { Gpu_op::READ, Gpu_op::WRITE, Gpu_op::COPY, Gpu_op::READ2_WRITE, Gpu_op::READ_WRITE2 })
     {
         const Run r = gpu.run(op, 10);
         CHECK(r.passes.size() == 1 && r.passes[0].size() == 10);
-        CHECK(r.bytes == 10. * (double)gpu.bytes());
+        const bool mixed = op == Gpu_op::READ2_WRITE || op == Gpu_op::READ_WRITE2;
+        CHECK(r.bytes == 10. * (double)(mixed ? gpu.bytes() / 48 * 48 : gpu.bytes()));
         CHECK(r.passes[0][0].start == 0.);
         for (size_t i = 1; i < 10; i++) // launches must not overlap: their times would count twice
             CHECK(r.passes[0][i].start >= r.passes[0][i - 1].start + r.passes[0][i - 1].seconds - 1e-6);
@@ -166,6 +168,8 @@ main(const int argc, char** const argv)
     CHECK(timed.seconds > 0.05 && timed.seconds < 1.);
     CHECK_THROWS(gpu.run(Gpu_op::READ, 0));
     CHECK_THROWS(gpu.run_for(Gpu_op::READ, 0.));
+    CHECK_THROWS(gpu.run_for(Gpu_op::READ, INFINITY));
+    CHECK(!gpu.run_for(Gpu_op::READ, 1e-20).passes[0].empty());
     Gpu_options wrong;
     wrong.memory_type = 1000;
     CHECK_THROWS(Gpu(*chosen, wrong));

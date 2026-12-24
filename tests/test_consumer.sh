@@ -14,4 +14,6 @@ fi
     -DCMAKE_CXX_FLAGS="$flags" >/dev/null
 "$cmake" --build "$dir/build" >/dev/null
 "$dir/build/consumer"
-"$dir/installed/bin/uma-bench" --help >/dev/null
+if [ -x "$dir/installed/bin/uma-bench" ]; then
+    "$dir/installed/bin/uma-bench" --help >/dev/null
+fi

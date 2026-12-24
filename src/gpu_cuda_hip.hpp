@@ -32,7 +32,8 @@ __global__ void
 kernel(void* const data, const Kernel_args a)
 {
     const kernels::Thread t{ blockIdx.x, gridDim.x, threadIdx.x };
-    if constexpr (K == Gpu_kernel::READ || K == Gpu_kernel::WRITE || K == Gpu_kernel::COPY)
+    if constexpr (K == Gpu_kernel::READ || K == Gpu_kernel::WRITE || K == Gpu_kernel::COPY ||
+                      K == Gpu_kernel::READ2_WRITE || K == Gpu_kernel::READ_WRITE2)
         kernels::load<K>((Vec4*)data, a, t);
     else if constexpr (K == Gpu_kernel::COMPUTE)
         kernels::compute((Vec4*)data, a, t);
@@ -59,7 +60,9 @@ launch(void* const data, const Kernel_args& args, const uint32_t groups, Stream 
 
 constexpr void (*launches[gpu_kernel_count])(void*, const Kernel_args&, uint32_t, Stream) = {
     launch<Gpu_kernel::READ>,          launch<Gpu_kernel::WRITE>,        launch<Gpu_kernel::COPY>,
-    launch<Gpu_kernel::COMPUTE>,       launch<Gpu_kernel::WINDOW_READ>,  launch<Gpu_kernel::WINDOW_WRITE>,
+    launch<Gpu_kernel::COMPUTE>,
+    launch<Gpu_kernel::READ2_WRITE>, launch<Gpu_kernel::READ_WRITE2>,
+    launch<Gpu_kernel::WINDOW_READ>,  launch<Gpu_kernel::WINDOW_WRITE>,
     launch<Gpu_kernel::CHASE>,         launch<Gpu_kernel::MESSAGE_VOLATILE>, launch<Gpu_kernel::MESSAGE_ATOMIC>,
     launch<Gpu_kernel::MESSAGE_NON_TEMPORAL>
 };

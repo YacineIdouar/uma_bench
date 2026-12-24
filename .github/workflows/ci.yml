@@ -1,0 +1,19 @@
+name: Build and test
+on: [push, pull_request]
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        vulkan: ["ON", "OFF"]
+        shared: ["ON", "OFF"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libhwloc-dev libvulkan-dev glslc python3-jinja2 python3-jsonschema
+      - run: cmake -S . -B build -DUMA_BENCH_VULKAN=${{ matrix.vulkan }} -DBUILD_SHARED_LIBS=${{ matrix.shared }}
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure

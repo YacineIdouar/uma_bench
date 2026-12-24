@@ -55,7 +55,7 @@ measure_gpu_memories(const Topology& topology, const Gpu_info& info, const Memor
             };
             go.memory_type = memory;
             Gpu gpu(info, go);
-            const Bandwidth b = one_bandwidth_round(topology, &gpu, bo, say);
+            const auto b = one_bandwidth_round(topology, &gpu, bo, say);
             for (const auto& x : b.alone)
             {
                 const bool cpu = x.device != "gpu";

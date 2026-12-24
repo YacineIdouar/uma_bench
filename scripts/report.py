@@ -621,11 +621,23 @@ def main():
             return f"{rate / 1e9:.1f} ({rate / before - 1:+.0%})"
 
         if mixes:
-            out += ["All the cores and the GPU at the same time, with the change from alone:", ""]
-            out += table(["CPU", "GPU", "CPU, GB/s", "GPU, GB/s", "Sum"],
-                         [[m["cpu_op"], m["gpu_op"], side(m["cpu_bytes_per_s"], alone[m["device"]][m["cpu_op"]]),
-                           side(m["gpu_bytes_per_s"], alone["gpu"][m["gpu_op"]]),
-                           f"{(m['cpu_bytes_per_s'] + m['gpu_bytes_per_s']) / 1e9:.1f}"] for m in mixes])
+            totals = {}
+            for r in rows(folder, "bandwidth_rounds.csv"):
+                key = r["device"], r["cpu_op"], r["gpu_op"]
+                totals.setdefault(key, []).append(r["combined_bytes_per_s"])
+
+            def combined(m):
+                paired = totals.get((m["device"], m["cpu_op"], m["gpu_op"]))
+                total = statistics.median(paired) if paired else m["cpu_bytes_per_s"] + m["gpu_bytes_per_s"]
+                return f"{total / 1e9:.1f}"
+
+            out += ["CPU and GPU running together, with the change from running alone.", ""]
+            if totals:
+                out += ["The combined rate is the median of the paired sums.", ""]
+            out += table(["Placement", "CPU", "GPU", "CPU, GB/s", "GPU, GB/s", "Combined GB/s"],
+                         [[m["device"], m["cpu_op"], m["gpu_op"],
+                           side(m["cpu_bytes_per_s"], alone[m["device"]][m["cpu_op"]]),
+                           side(m["gpu_bytes_per_s"], alone["gpu"][m["gpu_op"]]), combined(m)] for m in mixes])
 
     levels, steps, system = cache_results(folder, machine)
     curves = rows(folder, "cache_curves.csv")

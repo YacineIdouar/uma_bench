@@ -20,7 +20,7 @@ pc;
 void
 main()
 {
-    uint i = 0;
+    uint i = data[1]; // final link of the preceding launch, initialized by the host
     for (uint k = 0; k < pc.steps; k++)
         i = data[i];
     data[1] = i; // beside the first link: the compiler has to keep the reads

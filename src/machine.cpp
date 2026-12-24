@@ -1,4 +1,7 @@
 #include "uma_bench/machine.hpp"
+#include "revision.hpp"
+#include "build_flags.hpp"
+#include <cstdlib>
 
 #include <cctype>
 #include <cmath>
@@ -98,7 +101,10 @@ Machine::detect(const Topology& topology)
 Settings
 current_settings(const Topology& topology, const std::string& render_node)
 {
-    Settings s;
+    Settings s{{"uma_bench", UMA_BENCH_VERSION}, {"revision", UMA_BENCH_REVISION}, {"compiler", __VERSION__},
+               {"cxx_flags", UMA_BENCH_BUILD_FLAGS}, {"cpu_model", topology.cpu_model()}};
+    const char* events=std::getenv("UMA_BENCH_DRAM_EVENTS");
+    s.emplace_back("dram_events", events ? events : "auto: uncore_imc_free_running_* data_read data_write 1048576");
     char date[64] = "";
     const std::time_t now = std::time(nullptr);
     std::tm local{};

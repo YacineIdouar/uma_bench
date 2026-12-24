@@ -36,3 +36,30 @@ add_test(NAME clocks COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/test_clocks.sh ${PRO
 add_test(NAME consumer
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/test_consumer.sh ${CMAKE_COMMAND} ${PROJECT_BINARY_DIR}
                  ${CMAKE_CURRENT_SOURCE_DIR}/consumer ${CMAKE_CXX_COMPILER} "${CMAKE_CXX_FLAGS}")
+
+# Isolate this module from the vendor backend even when CUDA is enabled.
+add_library(mock_gpu MODULE mock_gpu.cpp)
+set_target_properties(mock_gpu PROPERTIES OUTPUT_NAME uma_bench_cuda LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/mock)
+target_compile_features(mock_gpu PRIVATE cxx_std_17)
+target_include_directories(mock_gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${generated})
+add_executable(test_experiment test_experiment.cpp)
+target_include_directories(test_experiment PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_experiment PRIVATE uma_bench::uma_bench)
+add_dependencies(test_experiment mock_gpu)
+add_test(NAME experiment COMMAND test_experiment)
+set_tests_properties(experiment PROPERTIES RUN_SERIAL ON TIMEOUT 90 ENVIRONMENT "UMA_BENCH_MODULES=$<TARGET_FILE_DIR:mock_gpu>")
+
+if(UMA_BENCH_TOOLS)
+    find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME experiment_reports COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_reports.py
+                 $<TARGET_FILE:uma-bench> ${PROJECT_SOURCE_DIR}/scripts)
+        set_tests_properties(experiment_reports PROPERTIES RUN_SERIAL ON TIMEOUT 150
+                             ENVIRONMENT "UMA_BENCH_MODULES=$<TARGET_FILE_DIR:mock_gpu>")
+    endif()
+endif()
+
+if(UMA_BENCH_PYTHON)
+    add_test(NAME bindings COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_bindings.py)
+    set_tests_properties(bindings PROPERTIES RUN_SERIAL ON ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:uma_bench_python>")
+endif()

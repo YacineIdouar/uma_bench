@@ -1,6 +1,6 @@
 # uma_bench: what each function does, and why to use it
 
-*22 December 2026, version 0.1.0. To build and run: [README](README.md). Reasons behind the choice of benchmarks:
+*24 December 2026, version 0.2.0. To build and run: [README](README.md). Reasons behind the choice of benchmarks:
 [the study's note](../Hardware_characterization_microbenchmarks.md). The figures come from the laptop, a Core Ultra 7
 165H.*
 
@@ -167,9 +167,13 @@ noisy to tell: measure again on a quiet machine, do not guess.
 
 | Option (`Bandwidth_options`) | Default | Meaning |
 |---|---|---|
-| `placements` | All the cores of each type, then all the cores | Cores to test. Only the last placement runs with the GPU |
+| `placements` | All the cores of each type, then all the cores | Cores to test. By default only the last placement runs with the GPU |
 | `seconds` | 0.5 s | Length of each measure, after 0.3 s of warm-up |
 | `rounds` | 3 | How many times everything is measured. The median is kept, so a short burst of another program does not count |
+
+The `pair_all` option runs each placement with the GPU. `warm_up` sets the lead time in seconds.
+`rounds` in the result retains the individual measurements. The paired measurements use `run_trial()`
+and include timing diagnostics and available aggregate counters in `bandwidth_rounds.csv`.
 
 ### 2.6 `measure_cache_bandwidth()`: B3, how fast is each cache?
 
@@ -513,7 +517,7 @@ GB/s, with all the cores of each type. The traffic of the DRAM comes from its co
 #### How to read the other results
 
 **B3, CPU and GPU together (§2.5).** The real traffic is between the sum of the table (no line read first) and that sum plus
-the writes of the cores (every line read first). B3 does not save the counters, so we do not know where in between:
+the writes of the cores (every line read first). These historical runs did not save counters. Version 0.2 saves paired counters when available.
 
 | All the cores | GPU | Sum in the table | What the DRAM moved |
 |---|---|---|---|
@@ -807,14 +811,11 @@ a new run replaces the previous results of the machine, those of the same API on
 
 ---
 
-## 6. What the library cannot do yet
+## 6. Contention experiments
 
-- **Measure memory latency.** `measure_neighbours()` times the exchange between two CPUs, not an access to the DRAM. This is
-  B4 and B5.
-- **Give the DRAM traffic of the writes in B3.** `measure_bandwidth()` only uses the ordinary write and does not save the
-  counters. Only B1 has the non-temporal write and the real traffic (§2.7).
-- **Load at a chosen rate.** A load goes as fast as it can. The only controls are the number of CPU threads and the number of
-  GPU groups. B6 needs a rate that can be set.
-- **Split the counted traffic** between the CPU and the GPU. Each side's traffic must be computed with `expected_traffic()`.
-- **Count DRAM traffic outside Intel laptop and desktop chips.** The clock of the GPU is also read on Intel only.
-- **Promise much on Arm.** B0 and B2 have run on one machine, a Jetson AGX Orin. B1 has no counter to check there.
+[The experiment guide](EXPERIMENTS.md) covers `measure_saturation()`, `run_trial()`, `measure_experiment()`
+and held-out prediction. These commands create separate timestamped directories. They run independently of `all`.
+
+The counters measure traffic across the machine. They cannot separate CPU and GPU contributions. Validate any
+custom event configuration with B1 before using it. GPU frequency sensors currently support Intel xe and i915.
+The vendor backends and hardware counters need validation on each target machine.

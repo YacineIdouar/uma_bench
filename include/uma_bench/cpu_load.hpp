@@ -17,6 +17,8 @@ enum class Cpu_op
     WRITE_NT, // non-temporal: goes around the caches, without that read
     COPY,     // from the first half of the memory to the second half
     COPY_NT,  // the same, with non-temporal writes
+    READ2_WRITE,  // two reads per write
+    READ_WRITE2,  // one read per two writes
     COMPUTE   // arithmetic in registers, no memory
 };
 
@@ -43,6 +45,7 @@ class UMA_BENCH_EXPORT Cpu_load
     Run run(Cpu_op op, size_t passes);
     // Each thread starts new passes until 'seconds' have elapsed.
     Run run_for(Cpu_op op, double seconds);
+    Run run_for(Cpu_op op, double seconds, Load_rate rate);
 
     // For the caches: from now on, a pass goes 'laps' times over the first 'bytes' bytes of the memory of each thread. Once
     // over a few KB would be shorter than reading the clock. 'bytes' is rounded up to 4 KiB; 0: back to once over all the

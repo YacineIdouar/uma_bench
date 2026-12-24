@@ -7,6 +7,7 @@
 #include <sched.h>
 
 #include "check.hpp"
+#include "chain.hpp"
 #include "cpu_kernels.hpp"
 #include "memory.hpp"
 #include "uma_bench/benchmarks.hpp"
@@ -63,6 +64,8 @@ check_kernels(const Kernels& k)
 int
 main()
 {
+    const Chase_plan plan((128u << 20) / link_size);
+    CHECK(plan.launches == 4 && plan.reads == (1u << 19));
     CHECK(!kernels().empty());
     for (const auto& k : kernels())
         check_kernels(k);
@@ -104,6 +107,8 @@ main()
             CHECK(load.run(Cpu_op::READ, 1).passes.size() == cpus.size());
         CHECK_THROWS(load.run(Cpu_op::READ, 0));
         CHECK_THROWS(load.run_for(Cpu_op::READ, 0.));
+        CHECK_THROWS(load.run_for(Cpu_op::READ, INFINITY));
+        CHECK(!load.run_for(Cpu_op::READ, 1e-20).passes[0].empty());
         CHECK_THROWS(load.run_for(Cpu_op::READ, std::nan("")));
 
         load.set_window(5000, 100); // rounded up to 8 KiB
@@ -129,6 +134,13 @@ main()
     for (const auto& s : counters.status())
         CHECK(!s.name.empty() && !s.status.empty());
 
+    Latency_options small;
+    small.largest = 8192;
+    small.everywhere = true;
+    for (const auto& k : topology.kinds())
+        if (topology.place(Placement::parse(k.name + ":0")).size() > 4)
+            CHECK_THROWS(measure_cache_latency(topology, nullptr, small));
+
     Bandwidth_options quick;
     quick.placements = { topology.kinds()[0].name + ":1" };
     quick.seconds = 0.1;
@@ -138,6 +150,7 @@ main()
     CHECK(steps == 6 && b.alone.size() == 3 && b.together.empty()); // read, write, copy, twice; no GPU
     for (const auto& x : b.alone)
         CHECK(x.device == "cpu " + quick.placements[0] && x.bytes_per_second > 1e7 && x.bytes_per_second < 1e12);
+    CHECK(b.rounds.size() == 2 && b.rounds[0].alone.size() == 3);
     quick.rounds = 0;
     CHECK_THROWS(measure_bandwidth(topology, nullptr, quick));
 
