@@ -242,13 +242,14 @@ measure_gpu_neighbours(const Topology& topology, const Gpu_info& info, const Pro
         const auto ns = message_ns(*candidate, cpus[0].os, 5);
         if (progress)
             progress("messages between CPU " + std::to_string(cpus[0].os) + " and the GPU, " + type.name() + ": " +
-                     (ns ? ns_text(*ns) : "one does not see what the other writes"));
+                     (ns ? ns_text(*ns) + ", " + candidate->message_read() + " reads" : "one does not see what the other writes"));
         if (!ns || (gpu && *ns >= fastest)) continue;
         fastest = *ns;
         gpu = std::move(candidate);
     }
     if (!gpu) return n;
     n.memory = gpu->memory_type();
+    n.read = gpu->message_read();
     if (progress) progress("messages between " + std::to_string(cpus.size()) + " CPUs and the GPU");
     for (int round = 0; round < 3; round++) // at different moments, like the pairs of CPUs
         for (size_t i = 0; i < cpus.size(); i++)
@@ -267,8 +268,8 @@ measure_gpu_neighbours(const Topology& topology, const Gpu_info& info, const Pro
 void
 Gpu_neighbours::save(const std::string& dir) const
 {
-    Csv csv(dir + "/neighbours_gpu.csv", { "cpu", "memory", "flags", "ns" });
+    Csv csv(dir + "/neighbours_gpu.csv", { "cpu", "memory", "flags", "read", "ns" });
     for (const auto& r : rows)
-        csv.row(r.cpu, memory.index, memory.name(), r.ns);
+        csv.row(r.cpu, memory.index, memory.name(), read, r.ns);
 }
 }

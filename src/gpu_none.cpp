@@ -71,6 +71,12 @@ Gpu::message_time()
     return {};
 }
 
+std::string
+Gpu::message_read() const
+{
+    return {};
+}
+
 void
 Gpu::set_compute_iterations(uint32_t)
 {

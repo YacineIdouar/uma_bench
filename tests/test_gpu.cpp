@@ -90,7 +90,8 @@ main()
             {
                 Gpu gpu(*chosen, small);
                 const auto seconds = gpu.message_time();
-                step((type.name() + (seconds ? ": answers" : ": no answer")).c_str());
+                step((type.name() + (seconds ? ": answers, " + gpu.message_read() + " reads" : ": no answer")).c_str());
+                CHECK(gpu.message_read().empty() == !seconds);
                 CHECK(!seconds || (type.host_visible && type.host_coherent && *seconds > 1e-9 && *seconds < 1e-3));
                 if (type.host_visible) CHECK(gpu.verify()); // also after a kernel that gave up
                 answered = answered || seconds;

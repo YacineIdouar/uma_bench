@@ -117,6 +117,8 @@ class UMA_BENCH_EXPORT Gpu
     // runs all along, its launch does not count. Pin the thread first. No value if the CPU cannot write in this memory
     // without a flush, or if one of the two does not see what the other one writes: Vulkan does not promise it.
     std::optional<double> message_time();
+    std::string message_read() const; // how the GPU sees them: "volatile", "atomic" or "non-temporal"; empty: not at all, or
+                                      // not tried yet
 
     void set_compute_iterations(uint32_t n); // length of a COMPUTE pass
     uint32_t compute_iterations() const;

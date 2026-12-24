@@ -82,6 +82,10 @@ results are structures (`Background`, `Neighbours`, `Counter_check`, `Settle`, `
 - **On the laptop** (Core Ultra 7 165H, 24 December 2026): 343 ns with a P-core or an E-core, 365 ns with an LPE-core. Between two
   cores, it is 15 to 98 ns. `HOST_CACHED` memory is a little slower, 385 ns. The NVIDIA GPU of this laptop does not see the
   messages in the memory of the CPU, only in its own (about 660 ns): a Jetson may have the same problem, not tested yet.
+- **Three ways to read the message,** tried in this order: a volatile read, an atomic operation, a non-temporal read. The first one
+  that works is used: it is in the column `read` of `neighbours_gpu.csv`. For a volatile read, Mesa skips all the caches of an Intel
+  GPU like the one of the laptop, but only the first one from Xe2 on: a Core Ultra 7 256V read the old value for ever in its last
+  cache (8 MB). A non-temporal read skips them all. On the laptop, it takes about 20 ns more than a volatile one.
 - **Run it twice.** In another run on the laptop, started 50 s after the machine, the E-cores took 604 ns and not 343. The lines
   between the E-cores and the LPE-cores took twice as long too (180 ns and not 84). The P-cores had not changed (347 ns).
 

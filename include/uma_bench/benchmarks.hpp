@@ -77,6 +77,7 @@ struct Gpu_neighbours
         double ns = 0.; // for a message to go from this CPU to a thread of the GPU, or back
     };
     Gpu_memory_type memory; // where the messages are
+    std::string read;       // how the GPU reads them, see Gpu::message_read()
     std::vector<Row> rows;  // empty: in no memory do the CPU and a running kernel see what the other one writes
 
     UMA_BENCH_EXPORT void save(const std::string& dir) const; // neighbours_gpu.csv

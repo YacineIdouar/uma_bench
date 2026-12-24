@@ -273,7 +273,7 @@ struct Gpu::Impl
     VkPipeline pipelines[4] = {};        // indexed by Gpu_op
     VkPipeline window_pipelines[2] = {}; // READ and WRITE in a window
     VkPipeline chase_pipeline = VK_NULL_HANDLE;
-    VkPipeline message_pipelines[2] = {}; // see OP in message.comp
+    VkPipeline message_pipelines[3] = {}; // see OP in message.comp
     int looks_with = -1;                  // the one of them that works in this memory; -1: not known yet
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkQueryPool queries = VK_NULL_HANDLE;
@@ -828,7 +828,7 @@ Gpu::message_time()
         volatile uint32_t* const data = (volatile uint32_t*)impl.map();
         ~Mapped() { vkUnmapMemory(impl.device, impl.memory); }
     } const mapped{ *impl };
-    for (const int op : { 0, 1 }) // some caches of a GPU keep the old value, but not for an atomic operation
+    for (const int op : { 0, 1, 2 }) // some caches of a GPU keep the old value, but not for all the ways to read it
     {
         if (impl->looks_with >= 0 && impl->looks_with != op) continue;
         const auto seconds = impl->exchange((uint32_t)op, mapped.data);
@@ -837,6 +837,13 @@ Gpu::message_time()
         return seconds;
     }
     return {};
+}
+
+std::string
+Gpu::message_read() const
+{
+    const char* const names[] = { "volatile", "atomic", "non-temporal" };
+    return impl->looks_with < 0 ? "" : names[impl->looks_with];
 }
 
 void

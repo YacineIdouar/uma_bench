@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_spirv_intrinsics : require
 
 // The answers of the GPU to the messages of the CPU, for Gpu::message_time(). A single thread waits for each message in one
 // place of the memory, and answers in another one: neither side ever writes where the other one does.
@@ -8,12 +9,25 @@
 
 layout(local_size_x = 1) in;
 
-layout(constant_id = 0) const uint OP = 0; // how to look at the message. 0: a read, 1: an atomic operation
+// How to look at the message. 0: a volatile read. 1: an atomic operation. 2: a non-temporal read, which means that no cache
+// has to keep the value. Mesa then skips all those of an Intel GPU. From Xe2 on (Lunar Lake), a volatile read only skips the
+// first one, and the kernel would read the old value of the last one for ever.
+layout(constant_id = 0) const uint OP = 0;
 
 layout(std430, set = 0, binding = 0) coherent volatile buffer Data
 {
     uint data[];
 };
+
+// The same memory. The compiler would ignore 'nontemporal' here (GL_EXT_nontemporal_keyword, with Vulkan 1.1), so these are
+// the instructions OpLoad and OpStore of SPIR-V themselves.
+layout(std430, set = 0, binding = 0) buffer Same_data
+{
+    uint same_data[];
+};
+const int NON_TEMPORAL = 4;
+spirv_instruction(id = 61) uint read_with(spirv_by_reference uint place, spirv_literal int how);
+spirv_instruction(id = 62) void write_with(spirv_by_reference uint place, uint value, spirv_literal int how);
 
 layout(push_constant) uniform Push
 {
@@ -27,6 +41,11 @@ const uint STOP = 0xffffffffu, NEVER = 0xfffffffeu;
 uint
 look()
 {
+    if (OP == 2)
+    {
+        memoryBarrierBuffer(); // this read is not volatile: the compiler must not do it only once
+        return read_with(same_data[0], NON_TEMPORAL);
+    }
     // the exchange never takes place, as the CPU never writes this value: an atomic read, which some caches do not serve
     return OP == 0 ? data[0] : atomicCompSwap(data[0], NEVER, NEVER);
 }
@@ -36,7 +55,10 @@ main()
 {
     for (uint expected = 1;; expected++)
     {
-        data[pc.answer] = expected; // the first one says that the kernel has started
+        if (OP == 2) // the first one says that the kernel has started
+            write_with(same_data[pc.answer], expected, NON_TEMPORAL);
+        else
+            data[pc.answer] = expected;
         memoryBarrierBuffer();
         uint left = pc.looks, seen = look();
         while (seen != expected && seen != STOP && left > 0)

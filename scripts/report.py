@@ -526,7 +526,8 @@ def main():
                       for (k, s), v in groups.items()])
         if gpu:
             out += [f"GPU: messages between a CPU and one thread of a kernel that runs all along, in memory {gpu[0]['memory']:.0f} "
-                    f"({gpu[0]['flags'].replace('|', ', ')}), the one where it is the fastest. The time contains the wait of the "
+                    f"({gpu[0]['flags'].replace('|', ', ')}), the one where it is the fastest" +
+                    (f", with {gpu[0]['read']} reads" if gpu[0].get("read") else "") + ". The time contains the wait of the "
                     "GPU between two looks at the memory.", ""]
         if plt:
             neighbours_figure(plt, folder, pairs, machine, gpu)

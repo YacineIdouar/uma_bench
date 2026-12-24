@@ -205,8 +205,8 @@ struct Session
             std::printf("  not measured: in no memory do the CPU and a running kernel see what the other one writes\n");
             return;
         }
-        std::printf("  in memory %d, %s\n  %-8s %8s %8s %8s\n", g.memory.index, g.memory.name().c_str(), "cores", "min",
-                    "median", "max");
+        std::printf("  in memory %d, %s, with %s reads\n  %-8s %8s %8s %8s\n", g.memory.index, g.memory.name().c_str(),
+                    g.read.c_str(), "cores", "min", "median", "max");
         for (const auto& k : topology.kinds())
         {
             std::vector<double> ns;
