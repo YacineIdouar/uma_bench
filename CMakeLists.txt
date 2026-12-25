@@ -176,6 +176,14 @@ endif()
 
 # ------------------------------------------------------------------------------------------------------------ program
 if(UMA_BENCH_TOOLS)
+    # The launcher must use the configured modules, including those enabled by a previous CMake invocation.
+    set(vendor_apis "")
+    foreach(api cuda hip sycl)
+        if(TARGET uma_bench_${api})
+            string(APPEND vendor_apis "${api}\n")
+        endif()
+    endforeach()
+    file(CONFIGURE OUTPUT "${generated}/vendor_apis.txt" CONTENT "@vendor_apis@" @ONLY)
     add_executable(uma-bench tools/uma-bench.cpp)
     target_link_libraries(uma-bench PRIVATE uma_bench::uma_bench)
     target_compile_options(uma-bench PRIVATE -Wall -Wextra)

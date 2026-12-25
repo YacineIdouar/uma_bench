@@ -79,23 +79,34 @@ Ubuntu and Debian). On a machine without one, unpack `mipp-v2.6.0-headers.tar.gz
 
 ### Build, test and run
 
-Run the complete suite from the repository root. The launcher builds the CLI and runs B0 through B8 where supported. It uses the first integrated GPU reported by Vulkan, regardless of vendor. If Vulkan development files, the shader compiler or an integrated GPU are unavailable, it runs CPU measurements and records which stages it skipped.
+Run `./run.sh` from the repository root. **Vulkan runs first**, followed by every vendor API enabled in that CMake build directory. The launcher runs B0 through B8 where supported. Use `--no-gpu` for a CPU-only build and run.
 
 ```sh
 git submodule update --init                   # once after cloning
-./run.sh                                      # complete suite
-./run.sh --quick                              # shorter setup check
+./run.sh                                      # Vulkan on a fresh build
+./run.sh --api sycl                           # Vulkan, then SYCL
+./run.sh --api cuda --api hip                 # add CUDA and HIP to the build
+./run.sh --quick                              # shorter check of the configured backends
 ./run.sh --quick --new-only                   # start at saturation
 ./run.sh --no-gpu                             # CPU only, no Vulkan required
-./run.sh --gpu renderD129                     # select a particular render node
-./run.sh --api vulkan                         # require Vulkan, allow a discrete GPU
-./run.sh --api hip                            # build and use HIP, also supports cuda or sycl
+./run.sh --gpu renderD129                     # select this render node for every backend
 ./run.sh --build build-clang --cxx clang++    # choose a build folder and compiler
 ```
 
-Each suite creates a fresh directory under `results/<machine>/` (or its API subdirectory). Use `--out DIR` to choose another parent. The printed `README.md` links to the reports and `run.log`. The suite covers both latency probe directions, a CPU-only control and two sharing matrices. The `sharing-write` report includes the B8 prediction check trained on `sharing-read`. The launcher skips B1 when DRAM counters are unavailable. An explicit `--api` or `--gpu` requires a matching GPU.
+The `--api` option enables a CMake module and stays in effect for that build directory. You can also configure it directly. These two examples both run Vulkan followed by CUDA on a fresh build.
 
-On an Intel laptop with a second GPU, `./run-intel.sh` selects the Intel iGPU at PCI `00:02.0` and delegates to the same launcher.
+```sh
+./run.sh --build build-cuda --api cuda
+
+cmake -S . -B build-cuda -DUMA_BENCH_CUDA=ON
+./run.sh --build build-cuda
+```
+
+To remove CUDA from that build, run `cmake -S . -B build-cuda -DUMA_BENCH_CUDA=OFF`. Each backend prefers an integrated GPU and otherwise uses its first available GPU. On laptops with two GPUs, check the device names in the report before comparing results. If a backend cannot find a GPU, the launcher reports the failure, attempts the remaining backends and exits with an error.
+
+Each suite creates a fresh directory under `results/<machine>/`. Use `--out DIR` to choose another parent. With multiple backends, the printed `README.md` links to separate folders such as `vulkan/` and `cuda/`, each with reports and a `run.log`. The suite covers both latency probe directions, a CPU-only control and two sharing matrices. The `sharing-write` report includes the B8 prediction check trained on `sharing-read`. The launcher skips B1 when DRAM counters are unavailable.
+
+On Intel laptops, `./run-intel.sh --api sycl` selects the Intel iGPU at PCI `00:02.0` for both Vulkan and SYCL.
 
 ### Classic benchmarks and individual commands
 
@@ -122,7 +133,7 @@ cmake -B build -DUMA_BENCH_CUDA=ON && cmake --build build -j
 build/uma-bench inventory --api cuda         # results in results/<machine>/cuda: the messages between the CPU and the GPU
 build/uma-bench memory --api cuda            # and each way to allocate, 1 min for each one
 scripts/apis.py results/<machine>            # Vulkan and CUDA side by side: apis.svg and apis.md. The Vulkan results are needed too
-./run.sh --api cuda --classic-only           # classic benchmarks in results/<machine>/cuda
+./run.sh --api cuda --classic-only           # Vulkan in results/<machine>, CUDA in results/<machine>/cuda
 ```
 
 - **HIP builds for the GPU of this machine.** For another one, add `-DUMA_BENCH_hip_FLAGS=--offload-arch=gfx1150`.

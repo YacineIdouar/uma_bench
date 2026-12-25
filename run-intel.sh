@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 for arg in "$@"; do
     case "$arg" in
         -h|--help) exec ./run.sh --help ;;
-        --api|--api=*|--gpu|--gpu=*|--no-gpu) echo "Use ./run.sh to choose a different device." >&2; exit 2 ;;
+        --gpu|--gpu=*|--no-gpu) echo "Use ./run.sh to choose a different device." >&2; exit 2 ;;
     esac
 done
 nodes=()
@@ -19,4 +19,4 @@ if ((${#nodes[@]} != 1)); then
     exit 1
 fi
 export VK_LOADER_DRIVERS_SELECT='*intel*'
-exec ./run.sh --build build-intel --out results/intel-igpu --api vulkan --gpu "${nodes[0]}" "$@"
+exec ./run.sh --build build-intel --out results/intel-igpu --gpu "${nodes[0]}" "$@"

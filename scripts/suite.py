@@ -1,4 +1,4 @@
-"""Build and run the UMA benchmarks supported by this machine."""
+"""Run Vulkan first, then each vendor API enabled in the CMake build."""
 
 import argparse
 from datetime import datetime
@@ -18,7 +18,8 @@ def arguments():
     parser.add_argument("--build", type=Path, default=Path("build"), help="CMake build directory")
     parser.add_argument("--cxx", help="C++ compiler")
     parser.add_argument("--out", type=Path, help="parent of a fresh suite directory (classic-only uses DIR directly)")
-    parser.add_argument("--api", choices=["vulkan", "cuda", "hip", "sycl"], help="require this GPU backend")
+    parser.add_argument("--api", choices=["vulkan", "cuda", "hip", "sycl"], action="append", default=[],
+                        help="enable an additional backend in this build directory (repeatable)")
     parser.add_argument("--gpu", help="select a render node, e.g. renderD128")
     parser.add_argument("--no-gpu", action="store_true", help="build and run CPU benchmarks only")
     group = parser.add_mutually_exclusive_group()
@@ -36,50 +37,77 @@ def arguments():
 
 
 def build(args):
-    vulkan = "OFF" if args.no_gpu or args.api in ("cuda", "hip", "sycl") else (
-        "ON" if args.api or args.gpu else "AUTO")
     configure = ["cmake", "-S", ".", "-B", str(args.build), "-DUMA_BENCH_TOOLS=ON",
-                 f"-DUMA_BENCH_VULKAN={vulkan}"]
+                 "-DUMA_BENCH_VULKAN=" + ("OFF" if args.no_gpu else "ON")]
     if args.cxx:
         configure.append(f"-DCMAKE_CXX_COMPILER={args.cxx}")
-    targets = ["uma-bench"]
-    if args.api and args.api != "vulkan":
-        configure.append(f"-DUMA_BENCH_{args.api.upper()}=ON")
-        targets.append(f"uma_bench_{args.api}")
+    for api in dict.fromkeys(args.api):
+        if api != "vulkan":
+            configure.append(f"-DUMA_BENCH_{api.upper()}=ON")
     subprocess.run(configure, check=True)
+    vendors = [] if args.no_gpu else (args.build / "generated/vendor_apis.txt").read_text().splitlines()
+    targets = ["uma-bench", *(f"uma_bench_{api}" for api in vendors)]
     subprocess.run(["cmake", "--build", args.build, "--parallel", os.getenv("CMAKE_BUILD_PARALLEL_LEVEL", "4"),
                     "--target", *targets], check=True)
-    return args.build.resolve() / "uma-bench"
+    return args.build.resolve() / "uma-bench", ([None] if args.no_gpu else ["vulkan", *vendors])
 
 
-def suite(bench, args, common):
-    device = ["--no-gpu"] if args.no_gpu else []
-    if args.api:
-        device.extend(["--api", args.api])
-    if args.gpu:
-        device.extend(["--gpu", args.gpu])
-    if args.classic_only:
-        output = ["--out", args.out] if args.out else []
-        return subprocess.call([bench, "all", *device, *common, *output])
+def suite(bench, args, common, apis):
+    root = None
+    failed = []
+    for api in apis:
+        label = api or "cpu"
+        print(f"Running {label}", flush=True)
+        device = ["--api", api] if api else ["--no-gpu"]
+        if args.gpu:
+            device.extend(["--gpu", args.gpu])
+        if args.classic_only:
+            output = []
+            if args.out:
+                output = ["--out", args.out / api if api and api != "vulkan" else args.out]
+            if subprocess.call([bench, "all", *device, *common, *output]):
+                failed.append(label)
+            continue
 
-    # Let the CLI choose the device, including on machines without DRM render nodes.
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run([bench, "inventory", "--detect-only", *device, *common, "--out", tmp], check=True)
-        machine = json.loads((Path(tmp) / "machine.json").read_text())
+        # Each API can expose a different set of GPUs. Only a user-selected node applies to all of them.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run([bench, "inventory", "--detect-only", *device, *common, "--out", tmp])
+            if result.returncode:
+                failed.append(label)
+                continue
+            machine = json.loads((Path(tmp) / "machine.json").read_text())
+        if root is None:
+            parent = args.out or Path("results") / machine["name"]
+            parent.mkdir(parents=True, exist_ok=True)
+            prefix = datetime.now().strftime("suite-%Y%m%d-%H%M%S-")
+            root = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+            if len(apis) > 1:
+                (root / "README.md").write_text(f"# {machine['cpu_model']} benchmark suite\n\n")
+        folder = root if len(apis) == 1 else root / label
+        folder.mkdir(exist_ok=True)
+        if len(apis) > 1:
+            with (root / "README.md").open("a") as out:
+                print(f"- [{label} · {machine['settings']['gpu']}]({label}/README.md)", file=out)
+        if run_backend(bench, args, common, machine, folder):
+            failed.append(label)
+
+    if failed:
+        message = "Failed backends: " + ", ".join(failed)
+        print(message, file=sys.stderr)
+        if root and len(apis) > 1:
+            with (root / "README.md").open("a") as out:
+                print(f"\n{message}", file=out)
+    if root:
+        print(f"Open {root / 'README.md'}")
+    return int(bool(failed))
+
+
+def run_backend(bench, args, common, machine, root):
     settings = machine["settings"]
     gpu = settings.get("gpu")
-    if gpu:
-        device = ["--api", settings["gpu_api"]]
-        if settings.get("gpu_render_node"):
-            device.extend(["--gpu", settings["gpu_render_node"]])
-    else:
-        device = ["--no-gpu"]
-    parent = Path("results") / machine["name"]
-    if args.api and args.api != "vulkan":
-        parent /= args.api
-    parent = args.out or parent
-    parent.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("suite-%Y%m%d-%H%M%S-"), dir=parent))
+    device = ["--api", settings["gpu_api"]] if gpu else ["--no-gpu"]
+    if settings.get("gpu_render_node"):
+        device.extend(["--gpu", settings["gpu_render_node"]])
     index = root / "README.md"
     log = root / "run.log"
     print(f"Saving results in {root}", flush=True)
@@ -168,7 +196,8 @@ def suite(bench, args, common):
 if __name__ == "__main__":
     args, extra = arguments()
     try:
-        sys.exit(suite(build(args), args, extra))
+        bench, apis = build(args)
+        sys.exit(suite(bench, args, extra, apis))
     except subprocess.CalledProcessError as error:
         sys.exit(error.returncode)
     except KeyboardInterrupt:
