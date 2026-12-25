@@ -43,6 +43,7 @@ Options
                 README.md. Their results go to results/<machine>/<api>
   --gpu NAME    render node, e.g. renderD128 (default: the first integrated GPU, or else the first one that --api finds)
   --no-gpu      CPU only
+  --detect-only inventory: save device and counter information without running benchmarks
   --drift S     settle: seconds of full load, 0 for none (default: 30)
   --latency     caches: measure the latency everywhere, also where the sizes are declared
   --placement P CPU placement e.g. P:4:apart (bandwidth and new commands)
@@ -74,7 +75,7 @@ struct Options
     Gpu_api api = Gpu_api::VULKAN;
     bool explicit_api = false, use_gpu = true, quick = false, latency = false;
     double drift = 30.;
-    bool drift_given = false, pair_all = false, placement_given = false;
+    bool drift_given = false, pair_all = false, placement_given = false, detect_only = false;
     bool rounds_given = false, seconds_given = false, warm_given = false;
     Experiment_options experiment;
     Gpu_options gpu_options;
@@ -205,6 +206,8 @@ parse(const int argc, char** const argv)
         }
         else if (name == "--no-gpu")
             o.use_gpu = false;
+        else if (name == "--detect-only")
+            o.detect_only = true;
         else if (name == "--quick")
             o.quick = true;
         else if (name == "--latency")
@@ -363,6 +366,7 @@ struct Session
     {
         const Counters counters;
         save_inventory(dir, machine, topology, gpus, counters.status(), settings());
+        if (options.detect_only) return;
         std::printf("\n%s (%s)\n", machine.cpu_model.c_str(), machine.name.c_str());
         for (const auto& k : topology.kinds())
             std::printf("  %-4s cores: CPUs %-32s max %.0f MHz\n", k.name.c_str(), join(k.cpus).c_str(), k.max_mhz);

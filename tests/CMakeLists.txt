@@ -52,6 +52,9 @@ set_tests_properties(experiment PROPERTIES RUN_SERIAL ON TIMEOUT 90 ENVIRONMENT 
 if(UMA_BENCH_TOOLS)
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME suite COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_suite.py
+                 $<TARGET_FILE:uma-bench> ${PROJECT_SOURCE_DIR}/scripts)
+        set_tests_properties(suite PROPERTIES ENVIRONMENT "UMA_BENCH_MODULES=$<TARGET_FILE_DIR:mock_gpu>")
         add_test(NAME experiment_reports COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_reports.py
                  $<TARGET_FILE:uma-bench> ${PROJECT_SOURCE_DIR}/scripts)
         set_tests_properties(experiment_reports PROPERTIES RUN_SERIAL ON TIMEOUT 150

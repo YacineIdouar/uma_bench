@@ -391,6 +391,10 @@ def main():
         if found and len(info["l3"]) == 1 and not set(kind["cpus"]) & set(info["l3"][0]["cpus"]):
             info["l3"][0]["cpus"] += kind["cpus"]
     mixes = rows(folder, "bandwidth_together.csv")
+    # With --pair-all the figure must use the same CPU placement for solo and paired rates.
+    if mixes:
+        placement = next((m["device"] for m in mixes if m["device"] == "cpu all:0"), mixes[-1]["device"])
+        mixes = [m for m in mixes if m["device"] == placement]
     for found, command in ((alone, "bandwidth"), (levels, "caches")):
         if not found:
             print(f"not measured, left out: run 'uma-bench {command}'", file=sys.stderr)

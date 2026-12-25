@@ -57,10 +57,19 @@ one_bandwidth_round(const Topology& topology, Gpu* const gpu, const Bandwidth_op
         for (const auto& mix : mixes)
         {
             say(device + ", " + to_string(mix.first) + ", with gpu, " + to_string(mix.second));
-            const auto trial = run_trial([&](double s) { return cpu->run_for(mix.first, s); },
-                                         [&](double s) { return gpu->run_for(mix.second, s); },
-                                         { warm_up, o.seconds, gpu->info().render_node });
-            if (!trial.valid()) throw std::runtime_error("bandwidth: incomplete overlap, increase warm-up time");
+            Trial trial;
+            for (int attempt = 1; attempt <= 3; ++attempt)
+            {
+                trial = run_trial([&](double s) { return cpu->run_for(mix.first, s); },
+                                  [&](double s) { return gpu->run_for(mix.second, s); },
+                                  { warm_up, o.seconds, gpu->info().render_node });
+                if (trial.valid()) break;
+                const auto problem = "incomplete overlap (" + std::to_string(trial.overlap) + " of " +
+                                     std::to_string(trial.seconds) + " s, clock uncertainty " +
+                                     std::to_string(trial.uncertainty) + " s)";
+                if (attempt == 3) throw std::runtime_error("bandwidth: " + problem + " after 3 attempts");
+                say(problem + ", retrying this pair");
+            }
             result.timing.push_back(trial);
             result.together.push_back(
               { device, to_string(mix.first), to_string(mix.second), *trial.cpu_rate, *trial.gpu_rate });

@@ -79,13 +79,30 @@ Ubuntu and Debian). On a machine without one, unpack `mipp-v2.6.0-headers.tar.gz
 
 ### Build, test and run
 
-```sh
-git submodule update --init                  # once after cloning, and after pulling a version that moves MIPP
-cmake -B build && cmake --build build -j     # another compiler: cmake -B build -DCMAKE_CXX_COMPILER=clang++
-ctest --test-dir build
+Run the complete suite from the repository root. The launcher builds the CLI and runs B0 through B8 where supported. It uses the first integrated GPU reported by Vulkan, regardless of vendor. If Vulkan development files, the shader compiler or an integrated GPU are unavailable, it runs CPU measurements and records which stages it skipped.
 
-./run.sh                                     # builds if needed, then runs B0 to B3 (10 to 12 min, about 4 more on AMD)
-./run.sh --build build-clang --cxx clang++   # the same, with another build folder and another compiler
+```sh
+git submodule update --init                   # once after cloning
+./run.sh                                      # complete suite
+./run.sh --quick                              # shorter setup check
+./run.sh --quick --new-only                   # start at saturation
+./run.sh --no-gpu                             # CPU only, no Vulkan required
+./run.sh --gpu renderD129                     # select a particular render node
+./run.sh --api vulkan                         # require Vulkan, allow a discrete GPU
+./run.sh --api hip                            # build and use HIP, also supports cuda or sycl
+./run.sh --build build-clang --cxx clang++    # choose a build folder and compiler
+```
+
+Each suite creates a fresh directory under `results/<machine>/` (or its API subdirectory). Use `--out DIR` to choose another parent. The printed `README.md` links to the reports and `run.log`. The suite covers both latency probe directions, a CPU-only control and two sharing matrices. The `sharing-write` report includes the B8 prediction check trained on `sharing-read`. The launcher skips B1 when DRAM counters are unavailable. An explicit `--api` or `--gpu` requires a matching GPU.
+
+On an Intel laptop with a second GPU, `./run-intel.sh` selects the Intel iGPU at PCI `00:02.0` and delegates to the same launcher.
+
+### Classic benchmarks and individual commands
+
+```sh
+cmake -B build && cmake --build build -j
+ctest --test-dir build
+./run.sh --classic-only                      # original B0–B3 suite, writes directly to results/<machine> or --out DIR
 scripts/report.py results/<machine>          # tables and figures in report.md
 scripts/snapshot.py results/<machine>        # M1u_architecture.svg for example: caches, memory, bandwidths. Its caption in .txt
                                              # M1u_latency.svg: the same with the latencies, if they were all measured
@@ -105,7 +122,7 @@ cmake -B build -DUMA_BENCH_CUDA=ON && cmake --build build -j
 build/uma-bench inventory --api cuda         # results in results/<machine>/cuda: the messages between the CPU and the GPU
 build/uma-bench memory --api cuda            # and each way to allocate, 1 min for each one
 scripts/apis.py results/<machine>            # Vulkan and CUDA side by side: apis.svg and apis.md. The Vulkan results are needed too
-./run.sh --api cuda                          # or all the benchmarks with CUDA. report.py and the others take results/<machine>/cuda
+./run.sh --api cuda --classic-only           # classic benchmarks in results/<machine>/cuda
 ```
 
 - **HIP builds for the GPU of this machine.** For another one, add `-DUMA_BENCH_hip_FLAGS=--offload-arch=gfx1150`.

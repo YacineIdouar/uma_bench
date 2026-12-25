@@ -215,6 +215,12 @@ measure_experiment(Experiment_kind kind,
             if (a) first = [&](double s) { return cpu->run_for(cpu_op, s, rate(a, result.cpu_peak)); };
             if (b) second = [&](double s) { return gpu->run_for(gpu_op, s, rate(b, result.gpu_peak)); };
             auto t = run_trial(first, second, timing);
+            // A scheduling delay or inconclusive device timestamps can leave a probe with no usable batch.
+            for (int retry = 0; probe && t.latency_ns.empty() && retry < 2; ++retry)
+            {
+                if (progress) progress("no complete latency batch, retrying this point");
+                t = run_trial(first, second, timing);
+            }
             if (cpu_control) t.gpu_passes.reset();
             if (probe && t.latency_ns.empty()) throw std::runtime_error("no complete latency batch, increase duration");
             result.rows.push_back({ round, a, b, std::move(t) });
